@@ -1,10 +1,10 @@
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import { AlertOctagon, AlertTriangle, CheckCircle2, Info, Radio } from "lucide-react";
 import type { Alert } from "../api/client";
 import { cx, timeAgo } from "../lib/format";
 
 const ICON = { info: Info, success: CheckCircle2, warning: AlertTriangle, critical: AlertOctagon };
-const COLOR = { info: "text-indigo-soft", success: "text-emerald", warning: "text-amber", critical: "text-rose" };
+const COLOR = { info: "text-work-ink", success: "text-emerald", warning: "text-accent", critical: "text-rose" };
 
 export function AlertFeed({
   alerts,
@@ -47,7 +47,7 @@ export function AlertFeed({
                   className={cx(
                     "flex w-full gap-3 rounded-lg px-3 py-2.5 text-left transition-colors",
                     clickable ? "cursor-pointer hover:bg-raised" : "cursor-default",
-                    (a.level === "warning" || a.level === "critical") && !a.read && "bg-amber/[0.06]",
+                    (a.level === "warning" || a.level === "critical") && !a.read && "bg-accent/[0.06]",
                   )}
                 >
                   <Icon className={cx("mt-0.5 size-4 shrink-0", COLOR[a.level])} aria-hidden />
