@@ -269,7 +269,9 @@ async def send_followups(state: ProcurementState) -> dict:
         if not to:
             continue
         try:
-            res = await gmail_service.send_message(to, subject, body, thread_id=thread_id, in_reply_to=in_reply_to)
+            res = await gmail_service.send_message(
+                to, subject, body, thread_id=thread_id, in_reply_to=in_reply_to, owner=await gmail_service.rfq_owner(rfq_id)
+            )
             async with session_scope() as s:
                 fu = await s.get(FollowUp, fu_id)
                 fu.status, fu.sent_at, fu.gmail_message_id = "SENT", datetime.now(timezone.utc), res.gmail_message_id

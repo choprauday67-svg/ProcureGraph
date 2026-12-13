@@ -36,10 +36,14 @@ def _reg_domain(email: str) -> str:
 
 
 async def _match(msg: gmail_service.FullMessage, me: str) -> Optional[tuple[str, Optional[str]]]:
-    """Return (rfq_id, vendor_id) if this message is a vendor reply to a tracked RFQ."""
+    """Return (rfq_id, vendor_id) if this message is a vendor reply to one of *this mailbox owner's* RFQs."""
     async with session_scope() as s:
         thread = (
-            await s.execute(select(SentThread).where(SentThread.gmail_thread_id == msg.thread_id))
+            await s.execute(
+                select(SentThread)
+                .join(RFQ, RFQ.id == SentThread.rfq_id)
+                .where(SentThread.gmail_thread_id == msg.thread_id, RFQ.user_id == me)
+            )
         ).scalars().first()
         if thread is not None:
             # In sandbox mode several vendors share one inbox, so thread id is the reliable key.
@@ -50,8 +54,8 @@ async def _match(msg: gmail_service.FullMessage, me: str) -> Optional[tuple[str,
             return None
         rfq_id = m.group(1).upper()
         rfq = await s.get(RFQ, rfq_id)
-        if rfq is None:
-            return None
+        if rfq is None or rfq.user_id != me:
+            return None  # a tag from someone else's RFQ never reaches this user's run
         # Fallback: match the sender domain to an approved vendor of that RFQ.
         dom = _reg_domain(msg.from_email)
         vendor = (
@@ -75,7 +79,7 @@ async def _capture(message_id: str, me: str) -> Optional[str]:
         if own:
             return None
 
-    msg = await gmail_service.get_message_full(message_id)
+    msg = await gmail_service.get_message_full(me, message_id)
     if msg.is_own_outbound or "DRAFT" in msg.label_ids:
         return None  # our own outbound mail (RFQs, follow-ups), tagged with a custom header
     matched = await _match(msg, me)
@@ -110,16 +114,27 @@ async def _capture(message_id: str, me: str) -> Optional[str]:
         data={"gmail_message_id": msg.id, "from": msg.from_addr, "subject": msg.subject,
               "attachments": [a.filename for a in msg.attachments]},
     )
-    await gmail_service.mark_processed(msg.id)
+    await gmail_service.mark_processed(me, msg.id)
     return rfq_id
 
 
 async def poll_once() -> int:
-    try:
-        me, cursor = await gmail_service.get_history_cursor()
-    except gmail_service.GmailNotConnected:
-        return 0
-    ids, new_cursor = await gmail_service.list_new_message_ids(cursor)
+    """Poll every connected mailbox. One user's failure (revoked token, quota) never blocks the others."""
+    total = 0
+    for me in await gmail_service.connected_users():
+        try:
+            total += await poll_mailbox(me)
+        except gmail_service.GmailNotConnected:
+            continue
+        except Exception as exc:
+            log.warning("Gmail poll failed for one mailbox: %s", exc)
+            _status["last_error"] = str(exc)[:500]
+    return total
+
+
+async def poll_mailbox(me: str) -> int:
+    cursor = await gmail_service.get_history_cursor(me)
+    ids, new_cursor = await gmail_service.list_new_message_ids(me, cursor)
     touched: set[str] = set()
     for mid in ids:
         try:
@@ -136,7 +151,7 @@ async def poll_once() -> int:
         rows = await s.execute(
             select(InboundMessage.rfq_id)
             .join(RFQ, RFQ.id == InboundMessage.rfq_id)
-            .where(InboundMessage.processed.is_(False), RFQ.status.in_(ACTIVE_STATUSES))
+            .where(InboundMessage.processed.is_(False), RFQ.status.in_(ACTIVE_STATUSES), RFQ.user_id == me)
             .distinct()
         )
         touched |= set(rows.scalars())

@@ -33,6 +33,17 @@ class TimestampMixin:
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class User(TimestampMixin, Base):
+    """A ProcureGraph account. Identity is the Google account the person signs in with."""
+
+    __tablename__ = "users"
+
+    email: Mapped[str] = mapped_column(String(320), primary_key=True)
+    name: Mapped[Optional[str]] = mapped_column(String(200))
+    plan: Mapped[str] = mapped_column(String(16), default="free", server_default="free")
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 class OAuthToken(Base):
     """Encrypted Gmail OAuth credentials (Fernet)."""
 
@@ -166,6 +177,7 @@ class Alert(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     rfq_id: Mapped[Optional[str]] = mapped_column(ForeignKey("rfqs.id", ondelete="CASCADE"), index=True)
+    user_email: Mapped[Optional[str]] = mapped_column(String(320), index=True)  # whose feed it appears in
     level: Mapped[str] = mapped_column(String(16), default="info")  # info|success|warning|critical
     kind: Mapped[str] = mapped_column(String(48))
     message: Mapped[str] = mapped_column(Text)

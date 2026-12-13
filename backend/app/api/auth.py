@@ -1,20 +1,24 @@
-"""Gmail OAuth routes."""
+"""Sign-in: each person signs in with their own Google account, which also connects their Gmail."""
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
+from app.api.deps import SESSION_KEY, current_user, session_user
 from app.config import get_settings
+from app.db.models import User
+from app.db.session import session_scope
 from app.services import alert_service, gmail_service
 
-router = APIRouter(prefix="/api/auth/gmail", tags=["auth"])
+router = APIRouter(prefix="/api/auth", tags=["auth"])
 log = logging.getLogger(__name__)
 
 
-@router.get("/start")
+@router.get("/gmail/start")
 async def start(login_hint: str | None = None):
     # login_hint only pre-selects the account in Google's chooser; Google still decides who signs in.
     hint = login_hint.strip() if login_hint and "@" in login_hint and len(login_hint) <= 254 else None
@@ -24,8 +28,8 @@ async def start(login_hint: str | None = None):
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.get("/callback")
-async def callback(code: str | None = None, state: str | None = None, error: str | None = None):
+@router.get("/gmail/callback")
+async def callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None):
     front = get_settings().frontend_url
     if error or not code or not state:
         return RedirectResponse(f"{front}/start?{urlencode({'gmail': 'error', 'reason': error or 'missing_code'})}")
@@ -34,18 +38,52 @@ async def callback(code: str | None = None, state: str | None = None, error: str
     except Exception as exc:
         log.exception("OAuth exchange failed")
         return RedirectResponse(f"{front}/start?{urlencode({'gmail': 'error', 'reason': str(exc)[:200]})}")
-    await alert_service.emit(f"Gmail connected as {email}", level="success", kind="gmail_connected")
-    await alert_service.audit("gmail_connected", rfq_id=None, actor="human", data={"email": email})
+
+    now = datetime.now(timezone.utc)
+    async with session_scope() as s:
+        user = await s.get(User, email)
+        first_time = user is None
+        if first_time:
+            user = User(email=email)
+            s.add(user)
+        user.last_login_at = now
+
+    # New session id on every sign-in: never carry an old cookie's contents across accounts.
+    request.session.clear()
+    request.session[SESSION_KEY] = email
+    if first_time:
+        await alert_service.emit("Welcome to ProcureGraph. Your Gmail is connected.", level="success",
+                                 kind="gmail_connected", user_email=email)
+    await alert_service.audit("signed_in", rfq_id=None, actor="human", data={"email": email, "first_time": first_time})
     return RedirectResponse(f"{front}/start?gmail=connected")
 
 
-@router.get("/status")
-async def status():
-    return await gmail_service.connection_status()
+@router.get("/me")
+async def me(user: str = Depends(current_user)):
+    async with session_scope() as s:
+        row = await s.get(User, user)
+    return {
+        "email": user,
+        "plan": row.plan if row else "free",
+        "gmail": await gmail_service.connection_status(user),
+    }
 
 
-@router.post("/disconnect")
-async def disconnect():
-    await gmail_service.disconnect()
-    await alert_service.audit("gmail_disconnected", rfq_id=None, actor="human")
+@router.get("/gmail/status")
+async def status(request: Request):
+    return await gmail_service.connection_status(session_user(request))
+
+
+@router.post("/logout")
+async def logout(request: Request):
+    request.session.clear()
+    return {"signed_in": False}
+
+
+@router.post("/gmail/disconnect")
+async def disconnect(request: Request, user: str = Depends(current_user)):
+    """Revoke this user's Gmail access and sign them out. Their requests stay for when they come back."""
+    await gmail_service.disconnect(user)
+    await alert_service.audit("gmail_disconnected", rfq_id=None, actor="human", data={"email": user})
+    request.session.clear()
     return {"connected": False}

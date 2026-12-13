@@ -45,7 +45,7 @@ The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostg
    - **Audience → Test users**: add the Gmail address you will connect. While the app is in *Testing*, only test users can authorize. Refresh tokens for apps in Testing expire after 7 days, so reconnect weekly or publish the app.
 4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
    - Application type: **Web application**.
-   - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback`
+   - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback` (add the production one when you deploy, see §5)
    - Copy the **Client ID** and **Client secret** into `backend/.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`).
 
 ## 2. Other keys
@@ -86,6 +86,41 @@ Open <http://localhost:5173>, click **Connect Gmail**, and create your first RFQ
 cd backend
 .venv\Scripts\python -m pytest -q
 ```
+
+## 5. Deploy (one service on Render)
+
+The API serves the built frontend from the same origin, so the whole app is one Docker service
+(`Dockerfile`). It needs an always-on instance, because the Gmail listener polls in the background and
+an RFQ can wait days for replies. Serverless platforms such as Vercel don't fit the API.
+
+1. On <https://render.com>: **New → Blueprint**, pick this repository. `render.yaml` defines the service.
+2. Render asks for the secret values. Paste them from your `backend/.env`:
+   - Reuse the same `ENCRYPTION_KEY` if you point at the same Neon database, so stored Gmail tokens still decrypt.
+   - Set `FRONTEND_URL` to the service URL, e.g. `https://procuregraph.onrender.com`.
+   - Set `GOOGLE_REDIRECT_URI` to that URL plus `/api/auth/gmail/callback`.
+   - `SESSION_SECRET` is generated for you.
+3. In Google Cloud Console → **Credentials → your OAuth client**:
+   - Add the production redirect URI next to the localhost one.
+   - Add `FRONTEND_URL` under **Authorized JavaScript origins**.
+4. In **Audience → Test users**, add each person who should be able to sign in (up to 100 while in Testing).
+
+The container runs `alembic upgrade head` on every start, so schema changes apply on deploy.
+
+**Opening it to anyone with a Google account.** `gmail.readonly` and `gmail.modify` are *restricted* scopes.
+Before strangers can sign in without being listed as test users, Google must verify the app. That
+includes a third-party security assessment (CASA). Until then the app works for listed test users only.
+
+## Accounts and data isolation
+
+- Everyone signs in with their own Google account. That one consent both identifies them and connects *their* Gmail.
+- RFQs go out from the signed-in person's own mailbox, and the listener only matches replies in that mailbox
+  to that person's requests.
+- Every RFQ route checks ownership. Someone else's request answers 404, exactly like one that doesn't exist.
+  Alerts and the live alert stream are filtered per user.
+- The session is a signed, HttpOnly, SameSite=Lax cookie (Secure over HTTPS) that holds only the email.
+  **Sign out** ends the session. **Disconnect Gmail** also revokes Google access; the requests are kept.
+- With `SANDBOX_ONLY=true`, each user can only send to their own inbox. Leave `SANDBOX_ALLOWED_RECIPIENTS`
+  empty on a shared server: any address listed there is open to every user.
 
 ## Security notes
 

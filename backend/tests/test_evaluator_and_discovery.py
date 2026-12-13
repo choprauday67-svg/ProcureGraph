@@ -97,14 +97,36 @@ async def test_send_message_refuses_real_vendor_when_locked(monkeypatch):
     from app.services import gmail_service
     monkeypatch.setattr(get_settings(), "sandbox_only", True)
 
-    async def fake_creds():
-        return "owner@gmail.com", object()
+    async def fake_creds(user):
+        return object()
     called = []
     monkeypatch.setattr(gmail_service, "_load_credentials", fake_creds)
     monkeypatch.setattr(gmail_service, "_call", lambda *a, **k: called.append(1))
     with pytest.raises(gmail_service.SandboxViolation):
-        await gmail_service.send_message(to="sales@realvendor.com", subject="x", body="y")
+        await gmail_service.send_message(to="sales@realvendor.com", subject="x", body="y", owner="owner@gmail.com")
     assert not called
+
+
+async def test_one_user_can_never_email_another_users_inbox(monkeypatch):
+    """With many users, each user's sandbox is their own inbox only: A's run can't mail B."""
+    import pytest
+    from app.config import get_settings
+    from app.services import gmail_service
+    monkeypatch.setattr(get_settings(), "sandbox_only", True)
+    monkeypatch.setattr(get_settings(), "sandbox_allowed_recipients", "")
+
+    seen = []
+
+    async def fake_creds(user):
+        seen.append(user)
+        return object()
+    called = []
+    monkeypatch.setattr(gmail_service, "_load_credentials", fake_creds)
+    monkeypatch.setattr(gmail_service, "_call", lambda *a, **k: called.append(a[0]))
+    with pytest.raises(gmail_service.SandboxViolation):
+        await gmail_service.send_message(to="bob@example.com", subject="x", body="y", owner="alice@example.com")
+    assert not called
+    assert seen == ["alice@example.com"]  # credentials are only ever loaded for the RFQ's owner
 
 
 async def test_followup_never_answers_vendor_questions(monkeypatch):
