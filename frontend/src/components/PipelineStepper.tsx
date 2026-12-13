@@ -1,8 +1,8 @@
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import type { RFQStatus } from "../api/client";
 import { cx } from "../lib/format";
 
-/** The LangGraph run drawn as the logo's node graph: agent steps are indigo, human checkpoints amber. */
+/** The LangGraph run as a node graph: agent steps in ink, human checkpoints in the orange accent. */
 const STEPS: { key: string; label: string; human?: boolean; statuses: RFQStatus[] }[] = [
   { key: "intake", label: "Read request", statuses: ["INTAKE", "NEEDS_CLARIFICATION"] },
   { key: "discover", label: "Find vendors", statuses: ["DISCOVERING"] },
@@ -43,7 +43,7 @@ export function PipelineStepper({ status, pausedAt, busy }: { status: RFQStatus;
               strokeWidth={3}
               strokeLinecap="round"
               className={cx(flowing && "flow-line")}
-              stroke={reached ? (STEPS[i + 1].human ? "#f59e0b" : "#6366f1") : "#23314f"}
+              stroke={reached ? (STEPS[i + 1].human ? "#ff7a2f" : "#2b2926") : "#e2ddd4"}
               style={{ transition: "stroke 400ms ease" }}
             />
           );
@@ -54,25 +54,25 @@ export function PipelineStepper({ status, pausedAt, busy }: { status: RFQStatus;
         {STEPS.map((s, i) => {
           const isDone = done || i < idx;
           const isActive = !done && i === idx;
-          const tone = s.human ? "amber" : "indigo";
-          const fill = isDone ? (s.human ? "#f59e0b" : i === STEPS.length - 1 ? "#10b981" : "#6366f1") : "#0f172a";
+          const tone = s.human ? "accent" : "work";
+          const fill = isDone ? (s.human ? "#ff7a2f" : i === STEPS.length - 1 ? "#0f9f6e" : "#2b2926") : "#ffffff";
           return (
             <li key={s.key} role="listitem" aria-current={isActive ? "step" : undefined} className="flex flex-col items-center gap-2 text-center">
               <motion.span
                 initial={false}
                 animate={{ scale: isActive ? 1.15 : 1 }}
                 transition={{ type: "spring", stiffness: 300, damping: 20 }}
-                className={cx("relative grid size-[18px] place-items-center rounded-full border-[3px]", isActive && "pulse-ring", isActive && (tone === "amber" ? "text-amber" : "text-indigo"))}
+                className={cx("relative grid size-[18px] place-items-center rounded-full border-[3px]", isActive && "pulse-ring", isActive && (tone === "accent" ? "text-accent" : "text-work"))}
                 style={{
                   background: isActive ? "#fff" : fill,
-                  borderColor: isActive ? (tone === "amber" ? "#f59e0b" : "#6366f1") : isDone ? fill : "#33466e",
-                  boxShadow: isActive ? `0 0 18px ${tone === "amber" ? "rgb(245 158 11 / .6)" : "rgb(99 102 241 / .6)"}` : undefined,
+                  borderColor: isActive ? (tone === "accent" ? "#ff7a2f" : "#2b2926") : isDone ? fill : "#d6d1c7",
+                  boxShadow: isActive ? `0 0 0 5px ${tone === "accent" ? "rgb(255 122 47 / .16)" : "rgb(43 41 38 / .1)"}` : undefined,
                 }}
               />
               <span
                 className={cx(
                   "hidden text-[12px] leading-tight sm:block",
-                  isActive ? (s.human ? "font-semibold text-amber-soft" : "font-semibold text-ink") : isDone ? "text-ink-muted" : "text-ink-faint",
+                  isActive ? (s.human ? "font-semibold text-accent-ink" : "font-semibold text-ink") : isDone ? "text-ink-muted" : "text-ink-faint",
                 )}
               >
                 {s.label}

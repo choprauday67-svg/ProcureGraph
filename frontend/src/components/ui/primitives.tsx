@@ -1,14 +1,14 @@
 import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Loader2 } from "lucide-react";
-import { cx } from "../lib/format";
+import { cx } from "@/lib/format";
 
-type Variant = "primary" | "secondary" | "ghost" | "amber" | "danger";
+type Variant = "primary" | "secondary" | "ghost" | "accent" | "danger";
 
 const VARIANTS: Record<Variant, string> = {
-  primary: "bg-indigo text-white hover:bg-indigo-soft disabled:bg-indigo/40",
-  secondary: "bg-raised text-ink border border-line hover:border-line-strong hover:bg-[#1b2846]",
+  primary: "bg-accent text-white shadow-[0_6px_16px_-8px_rgb(255_122_47/0.7)] hover:bg-[#f26a1d] disabled:bg-accent/50",
+  secondary: "bg-white text-ink border border-line shadow-[0_1px_2px_rgb(60_50_40/0.05)] hover:border-line-strong hover:bg-canvas",
   ghost: "text-ink-muted hover:text-ink hover:bg-raised",
-  amber: "bg-amber text-[#1a1203] hover:bg-amber-soft disabled:bg-amber/40",
+  accent: "bg-ink text-white hover:bg-work-ink disabled:bg-ink/40",
   danger: "text-rose hover:bg-rose/10",
 };
 
@@ -27,8 +27,8 @@ export const Button = forwardRef<HTMLButtonElement, BtnProps>(function Button(
       ref={ref}
       disabled={disabled || loading}
       className={cx(
-        "inline-flex cursor-pointer items-center justify-center gap-2 rounded-lg font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-70",
-        size === "sm" ? "h-8 px-3 text-[13px]" : "h-10 px-4 text-sm",
+        "inline-flex cursor-pointer items-center justify-center gap-2 rounded-full font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-70",
+        size === "sm" ? "h-8 px-3.5 text-[13px]" : "h-10 px-5 text-sm",
         VARIANTS[variant],
         className,
       )}
@@ -40,41 +40,41 @@ export const Button = forwardRef<HTMLButtonElement, BtnProps>(function Button(
   );
 });
 
-type Tone = "indigo" | "emerald" | "amber" | "rose" | "muted";
+type Tone = "work" | "emerald" | "accent" | "rose" | "muted";
 const TONES: Record<Tone, string> = {
-  indigo: "bg-indigo/12 text-indigo-soft ring-indigo/30",
-  emerald: "bg-emerald/12 text-emerald-soft ring-emerald/30",
-  amber: "bg-amber/12 text-amber-soft ring-amber/35",
-  rose: "bg-rose/12 text-[#fb7185] ring-rose/30",
-  muted: "bg-white/5 text-ink-muted ring-white/10",
+  work: "bg-ink/6 text-ink ring-ink/12",
+  emerald: "bg-emerald/10 text-emerald-ink ring-emerald/25",
+  accent: "bg-accent/12 text-accent-ink ring-accent/30",
+  rose: "bg-rose/8 text-rose ring-rose/25",
+  muted: "bg-ink/5 text-ink-muted ring-ink/10",
 };
 
 export function Badge({ tone = "muted", children, className }: { tone?: Tone; children: ReactNode; className?: string }) {
   return (
-    <span className={cx("inline-flex items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-xs font-medium ring-1 ring-inset", TONES[tone], className)}>
+    <span className={cx("inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset", TONES[tone], className)}>
       {children}
     </span>
   );
 }
 
 export function Dot({ tone, pulse }: { tone: Tone; pulse?: boolean }) {
-  const color = { indigo: "text-indigo", emerald: "text-emerald", amber: "text-amber", rose: "text-rose", muted: "text-ink-faint" }[tone];
+  const color = { work: "text-work", emerald: "text-emerald", accent: "text-accent", rose: "text-rose", muted: "text-ink-faint" }[tone];
   return (
     <span className={cx("relative inline-block size-2 shrink-0 rounded-full bg-current", color, pulse && "pulse-ring")} aria-hidden />
   );
 }
 
-export function Panel({ title, actions, children, className, tone }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; tone?: "amber" }) {
+export function Panel({ title, actions, children, className, tone }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; tone?: "accent" }) {
   return (
     <section
       className={cx(
-        "rounded-xl border bg-surface/90 backdrop-blur-sm",
-        tone === "amber" ? "border-amber/40 shadow-[0_0_0_1px_rgb(245_158_11/0.12),0_12px_40px_-16px_rgb(245_158_11/0.35)]" : "border-line",
+        "pg-card",
+        tone === "accent" && "pg-card-lit",
         className,
       )}
     >
       {(title || actions) && (
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line/80 px-5 py-3.5">
           <div className="min-w-0 text-[15px] font-semibold">{title}</div>
           {actions && <div className="flex items-center gap-2">{actions}</div>}
         </header>
@@ -97,7 +97,7 @@ export function Field({ label, hint, children, htmlFor }: { label: string; hint?
 }
 
 export const inputCls =
-  "w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-indigo focus:ring-2 focus:ring-indigo/25";
+  "w-full rounded-xl border border-line bg-white px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint outline-none transition-colors focus:border-accent focus:ring-4 focus:ring-accent/15";
 
 export function Toggle({ checked, onChange, label, id, disabled }: { checked: boolean; onChange: (v: boolean) => void; label: string; id: string; disabled?: boolean }) {
   return (
@@ -111,7 +111,7 @@ export function Toggle({ checked, onChange, label, id, disabled }: { checked: bo
       onClick={() => onChange(!checked)}
       className={cx(
         "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors duration-200 disabled:cursor-not-allowed disabled:opacity-60",
-        checked ? "bg-emerald" : "bg-line-strong",
+        checked ? "bg-accent" : "bg-line-strong",
       )}
     >
       <span className={cx("inline-block size-5 rounded-full bg-white shadow transition-transform duration-200", checked ? "translate-x-5" : "translate-x-0.5")} />

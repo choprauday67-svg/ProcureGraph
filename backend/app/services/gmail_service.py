@@ -80,15 +80,16 @@ def _new_flow(state: Optional[str] = None) -> Flow:
     return flow
 
 
-def build_auth_url() -> str:
+def build_auth_url(login_hint: str | None = None) -> str:
     now = time.time()
     for k, (_, ts) in list(_pending_states.items()):
         if now - ts > _STATE_TTL:
             _pending_states.pop(k, None)
     state = secrets.token_urlsafe(24)
     flow = _new_flow(state=state)
+    extra = {"login_hint": login_hint} if login_hint else {}
     url, _ = flow.authorization_url(
-        access_type="offline", prompt="consent", include_granted_scopes="true"
+        access_type="offline", prompt="consent", include_granted_scopes="true", **extra
     )
     _pending_states[state] = (getattr(flow, "code_verifier", None), now)
     return url

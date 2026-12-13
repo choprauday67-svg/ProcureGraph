@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import { ExternalLink, Lock, Mail, Plus, ShieldCheck, X } from "lucide-react";
 import { api, ApiError, type RFQDetail, type Vendor } from "../api/client";
 import { cx } from "../lib/format";
-import { Badge, Button, Empty, Panel, Toggle, inputCls } from "./ui";
+import { Badge, Button, Empty, Panel, Toggle, inputCls } from "@/components/ui/primitives";
 
 type Drafts = Record<string, { subject: string; body: string }>;
 
 function ScoreBar({ score }: { score: number }) {
-  const tone = score >= 75 ? "bg-emerald" : score >= 50 ? "bg-indigo" : "bg-ink-faint";
+  const tone = score >= 75 ? "bg-emerald" : score >= 50 ? "bg-work" : "bg-ink-faint";
   return (
     <div className="flex items-center gap-2" aria-label={`Bulk fit ${score} out of 100`}>
       <div className="h-1.5 w-16 overflow-hidden rounded-full bg-line">
@@ -45,7 +45,7 @@ function EmailCell({ rfqId, v, onSaved }: { rfqId: string; v: Vendor; onSaved: (
         onChange={(e) => setVal(e.target.value)}
         onBlur={save}
         onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
-        className={cx(inputCls, "h-8 py-1 text-[13px]", !v.contact_email && "border-amber/50", state === "error" && "border-rose")}
+        className={cx(inputCls, "h-8 py-1 text-[13px]", !v.contact_email && "border-accent/50", state === "error" && "border-rose")}
       />
       <p className="mt-1 truncate text-[11px] text-ink-faint">
         {state === "error"
@@ -134,11 +134,11 @@ export function VendorApprovalPanel({ rfq, onChanged, sandboxLocked }: { rfq: RF
 
   return (
     <Panel
-      tone="amber"
+      tone="accent"
       title={
         <span className="flex flex-wrap items-center gap-2">
           Choose who gets this RFQ
-          <Badge tone="amber">Waiting for you</Badge>
+          <Badge tone="accent">Waiting for you</Badge>
         </span>
       }
       actions={
@@ -185,19 +185,19 @@ export function VendorApprovalPanel({ rfq, onChanged, sandboxLocked }: { rfq: RF
               {vendors.map((v) => {
                 const on = selected.has(v.vendor_id);
                 return (
-                  <tr key={v.vendor_id} className={cx("border-b border-line/60 align-top transition-colors", on ? "bg-indigo/[0.06]" : "hover:bg-white/[0.02]")}>
+                  <tr key={v.vendor_id} className={cx("border-b border-line/60 align-top transition-colors", on ? "bg-accent/[0.05]" : "hover:bg-ink/[0.02]")}>
                     <td className="px-4 py-3">
                       <input
                         type="checkbox"
                         checked={on}
                         onChange={() => toggle(v.vendor_id)}
                         aria-label={`Send RFQ to ${v.name}`}
-                        className="size-4 cursor-pointer accent-[#6366f1]"
+                        className="size-4 cursor-pointer accent-accent"
                       />
                     </td>
                     <td className="px-2 py-3">
                       <div className="font-medium">{v.name}</div>
-                      <a href={v.website ?? `https://${v.domain}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] text-ink-muted hover:text-indigo-soft">
+                      <a href={v.website ?? `https://${v.domain}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] text-ink-muted hover:text-work-ink">
                         {v.domain} <ExternalLink className="size-3" aria-hidden />
                       </a>
                       {v.manually_added && <Badge className="ml-2">Added by you</Badge>}
@@ -267,7 +267,7 @@ export function VendorApprovalPanel({ rfq, onChanged, sandboxLocked }: { rfq: RF
           {sandbox ? (
             <input type="email" aria-label="Test inbox" value={redirect} onChange={(e) => setRedirect(e.target.value)} placeholder="test inbox" className={inputCls + " h-8 w-60 py-1 text-[13px]"} />
           ) : (
-            <span className="text-[13px] text-amber-soft">Real vendors will be emailed</span>
+            <span className="text-[13px] text-accent-ink">Real vendors will be emailed</span>
           )}
           {sandboxLocked && (
             <span className="flex items-center gap-1 text-[12px] text-ink-faint">
@@ -276,11 +276,11 @@ export function VendorApprovalPanel({ rfq, onChanged, sandboxLocked }: { rfq: RF
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {error && <p role="alert" className="mr-2 text-sm text-[#fb7185]">{error}</p>}
+          {error && <p role="alert" className="mr-2 text-sm text-rose">{error}</p>}
           <Button variant="secondary" onClick={preview} loading={loadingDrafts} disabled={!selected.size}>
             Preview emails
           </Button>
-          <Button variant="amber" onClick={approve} loading={sending} disabled={!selected.size}>
+          <Button variant="accent" onClick={approve} loading={sending} disabled={!selected.size}>
             Approve & send {selected.size || ""} RFQ{selected.size === 1 ? "" : "s"}
           </Button>
         </div>

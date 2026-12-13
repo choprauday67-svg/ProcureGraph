@@ -1,9 +1,9 @@
 import { Fragment, useMemo, useState } from "react";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { ChevronDown, FileSpreadsheet, FileText, FileJson, Mail, Table2, Layers, Trophy } from "lucide-react";
 import type { NormalizedQuote, RFQDetail, SourceFormat } from "../api/client";
 import { FIELD_LABEL, FORMAT_LABEL, QUOTE_STATUS_LABEL, cx, money, timeAgo } from "../lib/format";
-import { Badge, Empty, Panel } from "./ui";
+import { Badge, Empty, Panel } from "@/components/ui/primitives";
 
 const FORMAT_ICON: Record<SourceFormat, typeof Mail> = {
   unstructured_text: Mail,
@@ -66,9 +66,9 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full min-w-[1080px] text-sm">
-            <thead className="text-left text-[12px] text-ink-faint">
+            <thead className="whitespace-nowrap text-left text-[12px] text-ink-faint">
               <tr className="border-b border-line">
-                <th className="sticky left-0 z-[1] bg-surface px-4 py-2 font-medium">Vendor</th>
+                <th className="sticky left-0 z-[1] min-w-[230px] bg-surface px-4 py-2 font-medium">Vendor</th>
                 <th className="px-2 py-2 font-medium">Status</th>
                 <th className="px-2 py-2 text-right font-medium">Unit price</th>
                 <th className="px-2 py-2 text-right font-medium">Tax</th>
@@ -91,35 +91,35 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                 return (
                   <Fragment key={q.quote_id}>
                     <motion.tr
-                      initial={{ opacity: 0, backgroundColor: "rgba(16,185,129,0.18)" }}
-                      animate={{ opacity: 1, backgroundColor: isBest ? "rgba(16,185,129,0.06)" : "rgba(0,0,0,0)" }}
+                      initial={{ opacity: 0, backgroundColor: "rgba(15,159,110,0.14)" }}
+                      animate={{ opacity: 1, backgroundColor: isBest ? "rgba(15,159,110,0.06)" : "rgba(0,0,0,0)" }}
                       transition={{ duration: 1.2, delay: i * 0.04 }}
-                      className={cx("border-b border-line/60", q.quote_status === "declined" && "opacity-55", isBest && "shadow-[inset_3px_0_0_#10b981]")}
+                      className={cx("border-b border-line/60", q.quote_status === "declined" && "opacity-55", isBest && "shadow-[inset_3px_0_0_#0f9f6e]")}
                     >
-                      <td className={cx("sticky left-0 z-[1] bg-surface px-4 py-3", isBest && "shadow-[inset_3px_0_0_#10b981]")}>
-                        <div className="flex items-center gap-2 font-medium">
-                          {q.vendor_name}
+                      <td className={cx("sticky left-0 z-[1] bg-surface px-4 py-3", isBest && "shadow-[inset_3px_0_0_#0f9f6e]")}>
+                        <div className="font-medium leading-snug">{q.vendor_name}</div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
                           {isBest && <Badge tone="emerald">Best landed cost</Badge>}
+                          {timeAgo(q.created_at)}
                         </div>
-                        <div className="text-[11px] text-ink-faint">{timeAgo(q.created_at)}</div>
                       </td>
                       <td className="px-2 py-3">
-                        <Badge tone={q.quote_status === "complete_quote" ? "emerald" : q.quote_status === "declined" ? "muted" : "amber"}>
+                        <Badge tone={q.quote_status === "complete_quote" ? "emerald" : q.quote_status === "declined" ? "muted" : "accent"}>
                           {QUOTE_STATUS_LABEL[q.quote_status]}
                         </Badge>
                       </td>
-                      <td className={cx("num px-2 py-3 text-right", overBudget && "text-amber-soft")}>
+                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right", overBudget && "text-accent-ink")}>
                         {money(q.unit_price, q.currency)}
                         {overBudget && budget && <div className="text-[11px]">+{(((q.unit_price! - budget) / budget) * 100).toFixed(1)}% vs budget</div>}
                       </td>
-                      <td className="num px-2 py-3 text-right">{q.tax_rate_percent != null ? `${q.tax_rate_percent}%` : "—"}</td>
-                      <td className="num px-2 py-3 text-right">{money(q.shipping_cost, q.currency)}</td>
-                      <td className={cx("num px-2 py-3 text-right font-semibold", isBest ? "text-emerald-soft" : "text-ink")}>{money(q.total_landed_cost, q.currency)}</td>
-                      <td className={cx("num px-2 py-3 text-right", late && "text-amber-soft")}>{q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}</td>
+                      <td className="num whitespace-nowrap px-2 py-3 text-right">{q.tax_rate_percent != null ? `${q.tax_rate_percent}%` : "—"}</td>
+                      <td className="num whitespace-nowrap px-2 py-3 text-right">{money(q.shipping_cost, q.currency)}</td>
+                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right font-semibold", isBest ? "text-emerald-ink" : "text-ink")}>{money(q.total_landed_cost, q.currency)}</td>
+                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right", late && "text-accent-ink")}>{q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}</td>
                       <td className="max-w-[160px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.warranty_terms ?? ""}>{q.warranty_terms ?? "—"}</td>
                       <td className="max-w-[140px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.payment_terms ?? ""}>{q.payment_terms ?? "—"}</td>
                       <td className="px-2 py-3">
-                        <Badge tone="indigo"><Icon className="size-3.5" aria-hidden />{FORMAT_LABEL[q.source_format]}</Badge>
+                        <Badge tone="work"><Icon className="size-3.5" aria-hidden />{FORMAT_LABEL[q.source_format]}</Badge>
                         <div className="num mt-1 text-[11px] text-ink-faint">{Math.round(q.confidence_score * 100)}% sure</div>
                       </td>
                       <td className="px-2 py-3">

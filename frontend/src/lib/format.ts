@@ -35,13 +35,13 @@ export const STATUS_LABEL: Record<RFQStatus, string> = {
   FAILED: "Failed",
 };
 
-/** amber = needs you, indigo = agent working, emerald = done, rose = broken */
-export function statusTone(s: RFQStatus): "amber" | "indigo" | "emerald" | "rose" | "muted" {
-  if (s === "AWAITING_VENDOR_APPROVAL" || s === "EXCEPTION_REVIEW" || s === "NEEDS_CLARIFICATION") return "amber";
+/** accent = needs you, work = agent working, emerald = done, rose = broken */
+export function statusTone(s: RFQStatus): "accent" | "work" | "emerald" | "rose" | "muted" {
+  if (s === "AWAITING_VENDOR_APPROVAL" || s === "EXCEPTION_REVIEW" || s === "NEEDS_CLARIFICATION") return "accent";
   if (s === "COMPLETED") return "emerald";
   if (s === "FAILED") return "rose";
   if (s === "AWAITING_QUOTES") return "muted";
-  return "indigo";
+  return "work";
 }
 
 export const FORMAT_LABEL: Record<SourceFormat, string> = {

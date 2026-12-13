@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { api, ApiError, type RFQDetail } from "../api/client";
 import { cx } from "../lib/format";
-import { Badge, Button, Panel, inputCls } from "./ui";
+import { Badge, Button, Panel, inputCls } from "@/components/ui/primitives";
 
 type Decision = { action: "send" | "skip"; subject: string; body: string };
 
@@ -38,11 +38,11 @@ export function ExceptionReviewPanel({ rfq, onChanged }: { rfq: RFQDetail; onCha
 
   return (
     <Panel
-      tone="amber"
+      tone="accent"
       title={
         <span className="flex flex-wrap items-center gap-2">
           {drafts.length} quote{drafts.length > 1 ? "s" : ""} need{drafts.length > 1 ? "" : "s"} a decision
-          <Badge tone="amber">Waiting for you</Badge>
+          <Badge tone="accent">Waiting for you</Badge>
         </span>
       }
     >
@@ -56,7 +56,7 @@ export function ExceptionReviewPanel({ rfq, onChanged }: { rfq: RFQDetail; onCha
                 <ul className="mt-2 space-y-1.5">
                   {f.reasons.map((r) => (
                     <li key={r} className="flex gap-2 text-[13px] text-ink-muted">
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber" aria-hidden />
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-accent" aria-hidden />
                       {r}
                     </li>
                   ))}
@@ -70,7 +70,7 @@ export function ExceptionReviewPanel({ rfq, onChanged }: { rfq: RFQDetail; onCha
                       onClick={() => set(f.followup_id, { action: a })}
                       className={cx(
                         "cursor-pointer rounded-md px-3 py-1 text-[13px] transition-colors",
-                        d.action === a ? (a === "send" ? "bg-indigo text-white" : "bg-raised text-ink") : "text-ink-muted hover:text-ink",
+                        d.action === a ? (a === "send" ? "bg-work text-white" : "bg-raised text-ink") : "text-ink-muted hover:text-ink",
                       )}
                     >
                       {a === "send" ? "Send follow-up" : "Accept as is"}
@@ -87,8 +87,8 @@ export function ExceptionReviewPanel({ rfq, onChanged }: { rfq: RFQDetail; onCha
         })}
       </div>
       <footer className="flex flex-wrap items-center justify-end gap-3 border-t border-line px-4 py-4">
-        {error && <p role="alert" className="mr-auto text-sm text-[#fb7185]">{error}</p>}
-        <Button variant="amber" onClick={submit} loading={busy}>
+        {error && <p role="alert" className="mr-auto text-sm text-rose">{error}</p>}
+        <Button variant="accent" onClick={submit} loading={busy}>
           {sendCount ? `Send ${sendCount} follow-up${sendCount > 1 ? "s" : ""}` : "Accept quotes as they are"}
         </Button>
       </footer>

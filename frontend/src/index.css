@@ -1,31 +1,40 @@
 @import "tailwindcss";
 
+/* ProcureGraph, light edition: warm paper, ink type, one orange accent. Tokens are named for their
+   role (accent = needs you / main action, work = ink buttons and agent activity, emerald = best quote). */
 @theme {
-  --font-sans: "Fira Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Onest", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Fira Code", ui-monospace, monospace;
 
-  --color-canvas: #0a1120;
-  --color-surface: #0f172a;
-  --color-raised: #16213a;
-  --color-line: #23314f;
-  --color-line-strong: #33466e;
-  --color-ink: #e2e8f0;
-  --color-ink-muted: #94a3b8;
-  --color-ink-faint: #64748b;
+  --color-canvas: #f8f7f3;
+  --color-surface: #ffffff;
+  --color-raised: #f3f1ec;
+  --color-line: #e7e3db;
+  --color-line-strong: #d6d1c7;
+  --color-ink: #171717;
+  --color-ink-muted: #66625c;
+  --color-ink-faint: #8f8a83;
 
-  --color-indigo: #6366f1;
-  --color-indigo-soft: #818cf8;
-  --color-emerald: #10b981;
-  --color-emerald-soft: #34d399;
-  --color-amber: #f59e0b;
-  --color-amber-soft: #fbbf24;
-  --color-rose: #f43f5e;
+  --color-accent: #ff7a2f;
+  --color-accent-ink: #c2410c;
+  --color-work: #2b2926;
+  --color-work-ink: #57534e;
+  --color-emerald: #0f9f6e;
+  --color-emerald-ink: #047857;
+  --color-rose: #e11d48;
+
+  /* the reference block's names, kept so its markup reads the same */
+  --color-pg-page: #f8f7f3;
+  --color-pg-ink: #171717;
+  --color-pg-grey: #74716c;
+  --color-pg-line: #d9d6d0;
+  --color-pg-accent: #ff7a2f;
 }
 
 html,
 body,
 #root {
-  height: 100%;
+  min-height: 100%;
 }
 
 body {
@@ -41,28 +50,30 @@ body {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum";
+  letter-spacing: -0.01em;
 }
 
 :focus-visible {
-  outline: 2px solid var(--color-indigo-soft);
+  outline: 2px solid var(--color-accent);
   outline-offset: 2px;
   border-radius: 6px;
 }
 
 ::selection {
-  background: rgb(99 102 241 / 0.4);
+  background: rgb(255 122 47 / 0.22);
 }
 
-/* thin scrollbars that match the shell */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--color-line-strong) transparent;
 }
 
-/* faint dot grid behind the workspace: graph paper for a graph product */
-.graph-paper {
-  background-image: radial-gradient(rgb(129 140 248 / 0.09) 1px, transparent 1px);
-  background-size: 22px 22px;
+/* ---------- Workspace background: warm paper with a faint isometric floor ---------- */
+.pg-paper {
+  background:
+    radial-gradient(ellipse 60% 50% at 80% 0%, rgb(255 255 255 / 0.9) 0%, rgb(255 255 255 / 0) 70%),
+    radial-gradient(ellipse 40% 40% at 100% 100%, rgb(255 122 47 / 0.05) 0%, rgb(255 122 47 / 0) 70%),
+    var(--color-canvas);
 }
 
 @keyframes pulse-ring {
@@ -86,7 +97,204 @@ body {
   animation: dash-flow 0.9s linear infinite;
 }
 
+/* ========================================================================== */
+/* Hero block (adapted from the reference; prefix pg-)                          */
+/* ========================================================================== */
+
+.pg-root {
+  --pg-gutter: 20px;
+  --pg-nav-space: 76px; /* replaced by the measured height of the real nav */
+}
+@media (min-width: 640px) {
+  .pg-root { --pg-gutter: 32px; }
+}
+@media (min-width: 1024px) {
+  .pg-root { --pg-gutter: 56px; }
+}
+
+.pg-frame {
+  padding-left: var(--pg-gutter);
+  padding-right: var(--pg-gutter);
+}
+
+/* dvh, not vh: on mobile 100vh would overflow under the URL bar. */
+.pg-hero {
+  min-height: calc(100dvh - var(--pg-nav-space));
+}
+@media (max-width: 1023px) {
+  .pg-hero { min-height: 0; }
+}
+
+.pg-h1 {
+  font-size: clamp(2.5rem, 1.1rem + 3.6vw, 4.35rem);
+  line-height: 1.06;
+  letter-spacing: -0.035em;
+}
+
+.pg-h2 {
+  font-size: clamp(2rem, 1.2rem + 2.2vw, 3.1rem);
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+}
+
+.pg-bg {
+  background:
+    radial-gradient(ellipse 60% 70% at 74% 52%, rgb(255 255 255 / 0.95) 0%, rgb(255 255 255 / 0) 70%),
+    radial-gradient(ellipse 40% 45% at 78% 58%, rgb(255 122 47 / 0.07) 0%, rgb(255 122 47 / 0) 70%),
+    radial-gradient(ellipse 50% 40% at 100% 0%, rgb(233 230 223 / 0.7) 0%, rgb(233 230 223 / 0) 70%),
+    var(--color-pg-page);
+}
+
+.pg-halo {
+  border-radius: 9999px;
+  background: radial-gradient(closest-side, rgb(255 255 255 / 0.9), rgb(255 255 255 / 0));
+}
+
+.pg-floor,
+.pg-floor-lit {
+  --pg-floor-area: radial-gradient(ellipse 75% 80% at 72% 70%, #000 20%, transparent 100%);
+  --pg-floor-edges: linear-gradient(to left, transparent 0%, #000 22%), linear-gradient(to top, transparent 0%, #000 28%);
+  -webkit-mask-image: var(--pg-floor-area), var(--pg-floor-edges);
+  mask-image: var(--pg-floor-area), var(--pg-floor-edges);
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+}
+.pg-floor { opacity: 0.35; }
+
+.pg-floor-spot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  opacity: 0;
+  transition: opacity 400ms ease;
+  will-change: transform, opacity;
+  -webkit-mask-image: radial-gradient(closest-side, #000 0%, transparent 100%);
+  mask-image: radial-gradient(closest-side, #000 0%, transparent 100%);
+}
+.pg-floor-lit {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+[data-spot="on"] > .pg-floor-spot { opacity: 0.7; }
+
+@media (max-width: 1023px) {
+  .pg-floor,
+  .pg-floor-lit {
+    --pg-floor-area: radial-gradient(ellipse 90% 60% at 50% 75%, #000 20%, transparent 100%);
+  }
+}
+
+.pg-fade-edge {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 14%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 14%);
+}
+@media (max-width: 1023px) {
+  .pg-fade-edge {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+
+/* ---------- Nav ---------- */
+.pg-nav-bar {
+  border-bottom: 1px solid transparent;
+  transition: background-color 300ms ease, border-color 300ms ease;
+}
+.pg-nav-bar-scrolled {
+  background-color: rgb(248 247 243 / 0.78);
+  border-bottom-color: rgb(23 23 23 / 0.06);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+}
+
+/* ---------- Label flip: a button's label turns over like a cube on hover ---------- */
+.pg-flip { perspective: 600px; }
+.pg-flip-box {
+  --d: 0.75em;
+  display: inline-grid;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(var(--d) * -1)) rotateX(0deg);
+  transition: transform 550ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.pg-flip-face {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  height: 1.5em;
+  align-items: center;
+  justify-content: center;
+  line-height: 1.5em;
+  backface-visibility: hidden;
+  transform: translateZ(var(--d));
+}
+.pg-flip-back { transform: rotateX(-90deg) translateZ(var(--d)); }
+.pg-flip:hover .pg-flip-box,
+.pg-flip:focus-visible .pg-flip-box {
+  transform: translateZ(calc(var(--d) * -1)) rotateX(90deg);
+}
 @media (prefers-reduced-motion: reduce) {
+  .pg-flip-box { transition: none; }
+  .pg-flip:hover .pg-flip-box,
+  .pg-flip:focus-visible .pg-flip-box {
+    transform: translateZ(calc(var(--d) * -1));
+  }
+}
+
+.pg-dot { box-shadow: 0 0 0 4px rgb(255 122 47 / 0.14); }
+
+/* ---------- Intro: CSS so it plays from first paint, not after hydration ---------- */
+.pg-rise { animation: pg-rise 700ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.pg-drop { animation: pg-drop 600ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.pg-enter { animation: pg-enter 1100ms cubic-bezier(0.22, 1, 0.36, 1) 250ms backwards; }
+@keyframes pg-rise { from { opacity: 0; translate: 0 18px; } }
+@keyframes pg-drop { from { opacity: 0; translate: 0 -12px; } }
+@keyframes pg-enter { from { opacity: 0; scale: 0.97; } }
+
+/* ---------- Core motion ---------- */
+@keyframes pg-float {
+  from { transform: translateY(0); }
+  to { transform: translateY(calc(var(--pg-float, 6) * -1px)); }
+}
+.pg-float { animation: pg-float var(--pg-float-seconds, 6.5s) ease-in-out infinite alternate; }
+@keyframes pg-seam {
+  from { opacity: 0.78; }
+  to { opacity: 1; }
+}
+.pg-seam-pulse { animation: pg-seam 4.8s ease-in-out infinite alternate; }
+
+/* ---------- Glass cards (stage cards, pricing, onboarding) ---------- */
+.pg-card {
+  border: 1px solid rgb(23 23 23 / 0.06);
+  border-radius: 1.3em;
+  background: rgb(255 255 255 / 0.82);
+  box-shadow:
+    0 1px 2px rgb(60 50 40 / 0.04),
+    0 14px 34px -18px rgb(90 78 62 / 0.3),
+    inset 0 1px 0 rgb(255 255 255 / 0.9);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  transition: border-color 300ms ease, box-shadow 300ms ease;
+}
+.pg-card-lit {
+  border-color: rgb(255 122 47 / 0.35);
+  box-shadow:
+    0 1px 2px rgb(60 50 40 / 0.04),
+    0 18px 38px -18px rgb(255 122 47 / 0.4),
+    inset 0 1px 0 rgb(255 255 255 / 0.9);
+}
+@container (max-width: 640px) {
+  .pg-stage-apps { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pg-rise,
+  .pg-drop,
+  .pg-enter,
+  .pg-float,
+  .pg-seam-pulse {
+    animation: none;
+  }
   *,
   *::before,
   *::after {
