@@ -13,13 +13,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent import runner
 from app.agent.nodes.evaluator import ANSWER_PLACEHOLDER, best_quote, best_summary
 from app.agent.nodes.outreach import build_rfq_draft
+from app.api.deps import current_user, require_rfq_owner
 from app.config import get_settings
 from app.db.models import RFQ, FollowUp, InboundMessage, Quote, SentThread, Vendor
 from app.db.session import get_checkpointer, get_session
 from app.services import alert_service, gmail_service
 from app.services.search_service import registered_domain
 
-router = APIRouter(prefix="/api/rfqs", tags=["rfqs"])
+router = APIRouter(prefix="/api/rfqs", tags=["rfqs"], dependencies=[Depends(require_rfq_owner)])
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +109,7 @@ def new_rfq_id() -> str:
 # Routes
 # ---------------------------------------------------------------------------
 @router.post("", status_code=201)
-async def create_rfq(body: CreateRFQ, s: AsyncSession = Depends(get_session)):
-    user = await gmail_service.get_connected_email() or "local-operator"
+async def create_rfq(body: CreateRFQ, s: AsyncSession = Depends(get_session), user: str = Depends(current_user)):
     rfq_id = new_rfq_id()
     while await s.get(RFQ, rfq_id) is not None:
         rfq_id = new_rfq_id()
@@ -136,8 +136,10 @@ async def create_rfq(body: CreateRFQ, s: AsyncSession = Depends(get_session)):
 
 
 @router.get("")
-async def list_rfqs(s: AsyncSession = Depends(get_session)):
-    rows = (await s.execute(select(RFQ).order_by(RFQ.created_at.desc()).limit(200))).scalars().all()
+async def list_rfqs(s: AsyncSession = Depends(get_session), user: str = Depends(current_user)):
+    rows = (
+        await s.execute(select(RFQ).where(RFQ.user_id == user).order_by(RFQ.created_at.desc()).limit(200))
+    ).scalars().all()
     return [rfq_summary(r) for r in rows]
 
 
@@ -240,11 +242,13 @@ async def preview_drafts(rfq_id: str, body: PreviewDrafts, s: AsyncSession = Dep
 
 
 @router.post("/{rfq_id}/approve-vendors")
-async def approve_vendors(rfq_id: str, body: ApproveVendors, s: AsyncSession = Depends(get_session)):
+async def approve_vendors(
+    rfq_id: str, body: ApproveVendors, s: AsyncSession = Depends(get_session), user: str = Depends(current_user)
+):
     rfq = await _get_rfq(s, rfq_id)
     if await runner.paused_at(rfq_id) != "draft_and_send_rfqs":
         raise HTTPException(409, f"RFQ is not awaiting vendor approval (status {rfq.status})")
-    status = await gmail_service.connection_status()
+    status = await gmail_service.connection_status(user)
     if not status.get("connected"):
         raise HTTPException(400, "Connect Gmail before sending RFQs")
 

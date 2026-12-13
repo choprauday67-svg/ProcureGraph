@@ -162,6 +162,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
   });
+  if (res.status === 401 && location.pathname.startsWith("/app") && path !== "/api/auth/me") {
+    // Session expired or signed out in another tab: back to sign-in.
+    history.replaceState(null, "", "/start");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }
   if (!res.ok) {
     let msg = res.statusText;
     try {
@@ -182,6 +187,8 @@ export const api = {
   gmailStatus: () => req<GmailStatus>("/api/auth/gmail/status"),
   gmailConnectUrl: "/api/auth/gmail/start",
   gmailDisconnect: () => post<{ connected: false }>("/api/auth/gmail/disconnect"),
+  me: () => req<{ email: string; plan: string; gmail: GmailStatus }>("/api/auth/me"),
+  logout: () => post<{ signed_in: false }>("/api/auth/logout"),
 
   listRfqs: () => req<RFQSummary[]>("/api/rfqs"),
   getRfq: (id: string) => req<RFQDetail>(`/api/rfqs/${id}`),

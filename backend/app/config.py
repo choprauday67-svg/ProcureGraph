@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     sandbox_allowed_recipients: str = ""  # comma-separated extra test inboxes
 
     frontend_url: str = "http://localhost:5173"
+    frontend_dist: str = ""  # path to the built frontend (frontend/dist); set in production only
     gmail_poll_seconds: int = 30
     log_level: str = "INFO"
 
@@ -83,6 +84,10 @@ class Settings(BaseSettings):
     @property
     def sandbox_allowlist(self) -> set[str]:
         return {e.strip().lower() for e in self.sandbox_allowed_recipients.split(",") if e.strip()}
+
+    @property
+    def cookie_secure(self) -> bool:
+        return self.frontend_url.startswith("https://")
 
     @property
     def gmail_configured(self) -> bool:

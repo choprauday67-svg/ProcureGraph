@@ -21,7 +21,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from app.config import GMAIL_SCOPES, decrypt, encrypt, get_settings
 from app.db.models import OAuthToken
@@ -115,8 +115,7 @@ async def exchange_code(code: str, state: str) -> str:
     creds, profile = await asyncio.to_thread(_exchange)
     email = profile["emailAddress"].lower()
     async with session_scope() as s:
-        # single-tenant: one connected mailbox at a time
-        await s.execute(delete(OAuthToken).where(OAuthToken.user_email != email))
+        # one mailbox per user; signing in again refreshes that user's tokens only
         row = await s.get(OAuthToken, email)
         if row is None:
             row = OAuthToken(user_email=email)
@@ -131,51 +130,67 @@ async def exchange_code(code: str, state: str) -> str:
     return email
 
 
-async def connection_status() -> dict[str, Any]:
+async def connection_status(user: Optional[str]) -> dict[str, Any]:
+    configured = get_settings().gmail_configured
+    if not user:
+        return {"connected": False, "configured": configured}
     async with session_scope() as s:
-        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        row = await s.get(OAuthToken, user)
     if row is None:
-        return {"connected": False, "configured": get_settings().gmail_configured}
+        return {"connected": False, "configured": configured, "email": user}
     return {
         "connected": bool(row.enc_refresh_token),
-        "configured": get_settings().gmail_configured,
+        "configured": configured,
         "email": row.user_email,
         "connected_at": row.connected_at.isoformat() if row.connected_at else None,
         "scopes": row.scopes,
     }
 
 
-async def disconnect() -> None:
+async def disconnect(user: str) -> None:
+    """Revoke and delete one user's Gmail tokens. Their requests stay; sending stops until they sign in again."""
     async with session_scope() as s:
-        rows = (await s.execute(select(OAuthToken))).scalars().all()
-        for row in rows:
-            token = decrypt(row.enc_refresh_token) or decrypt(row.enc_access_token)
-            if token:
-                try:
-                    import httpx
+        row = await s.get(OAuthToken, user)
+        if row is None:
+            return
+        token = decrypt(row.enc_refresh_token) or decrypt(row.enc_access_token)
+        if token:
+            try:
+                import httpx
 
-                    async with httpx.AsyncClient(timeout=10) as c:
-                        await c.post("https://oauth2.googleapis.com/revoke", params={"token": token})
-                except Exception as exc:  # best effort
-                    log.warning("Token revoke failed: %s", exc)
-            await s.delete(row)
+                async with httpx.AsyncClient(timeout=10) as c:
+                    await c.post("https://oauth2.googleapis.com/revoke", params={"token": token})
+            except Exception as exc:  # best effort
+                log.warning("Token revoke failed: %s", exc)
+        await s.delete(row)
+    _label_id_cache.pop(user, None)
 
 
 # ---------------------------------------------------------------------------
 # Credentials
 # ---------------------------------------------------------------------------
-async def get_connected_email() -> Optional[str]:
+async def connected_users() -> list[str]:
     async with session_scope() as s:
-        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
-        return row.user_email if row else None
+        rows = await s.execute(select(OAuthToken.user_email).where(OAuthToken.enc_refresh_token.is_not(None)))
+        return list(rows.scalars())
 
 
-async def _load_credentials() -> tuple[str, Credentials]:
+async def rfq_owner(rfq_id: str) -> str:
+    from app.db.models import RFQ
+
+    async with session_scope() as s:
+        rfq = await s.get(RFQ, rfq_id)
+        if rfq is None:
+            raise GmailNotConnected(f"Unknown RFQ {rfq_id}")
+        return rfq.user_id
+
+
+async def _load_credentials(user: str) -> Credentials:
     s_ = get_settings()
     async with session_scope() as s:
-        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        row = await s.get(OAuthToken, user)
         if row is None or not row.enc_refresh_token:
-            raise GmailNotConnected("Gmail is not connected")
+            raise GmailNotConnected(f"Gmail is not connected for {user}")
         creds = Credentials(
             token=decrypt(row.enc_access_token),
             refresh_token=decrypt(row.enc_refresh_token),
@@ -186,25 +201,24 @@ async def _load_credentials() -> tuple[str, Credentials]:
         )
         if row.expiry:
             creds.expiry = row.expiry.astimezone(timezone.utc).replace(tzinfo=None)
-        email = row.user_email
 
     if not creds.valid:
         old = creds.token
         await asyncio.to_thread(creds.refresh, Request())
         if creds.token != old:
             async with session_scope() as s:
-                row = await s.get(OAuthToken, email)
+                row = await s.get(OAuthToken, user)
                 if row:
                     row.enc_access_token = encrypt(creds.token)
                     row.expiry = creds.expiry.replace(tzinfo=timezone.utc) if creds.expiry else None
                     if creds.refresh_token:
                         row.enc_refresh_token = encrypt(creds.refresh_token)
-    return email, creds
+    return creds
 
 
-async def _call(fn) -> Any:
-    """Run fn(service) in a thread with fresh credentials."""
-    _, creds = await _load_credentials()
+async def _call(user: str, fn) -> Any:
+    """Run fn(service) in a thread with that user's fresh credentials."""
+    creds = await _load_credentials(user)
 
     def _run():
         svc = build("gmail", "v1", credentials=creds, cache_discovery=False)
@@ -230,8 +244,11 @@ async def send_message(
     *,
     thread_id: Optional[str] = None,
     in_reply_to: Optional[str] = None,
+    owner: str,
 ) -> SentResult:
-    sender, _ = await _load_credentials()
+    """Send from the owner's own Gmail. `owner` is the RFQ's user, never a shared account."""
+    sender = owner
+    await _load_credentials(sender)
     # Hard safety lock, enforced at the only place mail leaves the app.
     if not sandbox_allowed(to, sender):
         raise SandboxViolation(
@@ -255,11 +272,11 @@ async def send_message(
     if thread_id:
         payload["threadId"] = thread_id
 
-    resp = await _call(lambda svc: svc.users().messages().send(userId="me", body=payload).execute())
+    resp = await _call(sender, lambda svc: svc.users().messages().send(userId="me", body=payload).execute())
     # Gmail may rewrite Message-ID; read back the real one for reply correlation.
     rfc_id = message_id
     try:
-        meta = await _call(
+        meta = await _call(sender,
             lambda svc: svc.users()
             .messages()
             .get(userId="me", id=resp["id"], format="metadata", metadataHeaders=["Message-ID"])
@@ -300,12 +317,12 @@ class FullMessage:
     attachments: list[AttachmentData] = field(default_factory=list)
 
 
-async def get_history_cursor() -> tuple[str, Optional[str]]:
+async def get_history_cursor(user: str) -> Optional[str]:
     async with session_scope() as s:
-        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        row = await s.get(OAuthToken, user)
         if row is None:
-            raise GmailNotConnected("Gmail is not connected")
-        return row.user_email, row.last_history_id
+            raise GmailNotConnected(f"Gmail is not connected for {user}")
+        return row.last_history_id
 
 
 async def save_history_cursor(email: str, history_id: str) -> None:
@@ -315,7 +332,7 @@ async def save_history_cursor(email: str, history_id: str) -> None:
             row.last_history_id = history_id
 
 
-async def list_new_message_ids(since_history_id: Optional[str]) -> tuple[list[str], Optional[str]]:
+async def list_new_message_ids(user: str, since_history_id: Optional[str]) -> tuple[list[str], Optional[str]]:
     """Return (message ids added since cursor, new cursor). Falls back to a subject search if history expired."""
     if since_history_id:
         try:
@@ -336,7 +353,7 @@ async def list_new_message_ids(since_history_id: Optional[str]) -> tuple[list[st
                         .execute()
                     )
 
-                resp = await _call(_page)
+                resp = await _call(user, _page)
                 for h in resp.get("history", []):
                     for added in h.get("messagesAdded", []):
                         ids.append(added["message"]["id"])
@@ -350,13 +367,13 @@ async def list_new_message_ids(since_history_id: Optional[str]) -> tuple[list[st
                 raise
             log.warning("Gmail historyId expired; falling back to search")
 
-    resp = await _call(
+    resp = await _call(user,
         lambda svc: svc.users()
         .messages()
         .list(userId="me", q='subject:"[PG-" newer_than:14d', maxResults=100)
         .execute()
     )
-    profile = await _call(lambda svc: svc.users().getProfile(userId="me").execute())
+    profile = await _call(user, lambda svc: svc.users().getProfile(userId="me").execute())
     return [m["id"] for m in resp.get("messages", [])], str(profile.get("historyId"))
 
 
@@ -364,8 +381,8 @@ def _b64(data: str) -> bytes:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
 
 
-async def get_message_full(message_id: str) -> FullMessage:
-    msg = await _call(
+async def get_message_full(user: str, message_id: str) -> FullMessage:
+    msg = await _call(user,
         lambda svc: svc.users().messages().get(userId="me", id=message_id, format="full").execute()
     )
     headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
@@ -413,7 +430,7 @@ async def get_message_full(message_id: str) -> FullMessage:
         if size > MAX_ATTACHMENT_BYTES:
             log.warning("Skipping oversized attachment %s (%s bytes)", filename, size)
             continue
-        att = await _call(
+        att = await _call(user,
             lambda svc, a=att_id: svc.users()
             .messages()
             .attachments()
@@ -425,19 +442,20 @@ async def get_message_full(message_id: str) -> FullMessage:
     return out
 
 
-_label_id_cache: dict[str, str] = {}
+_label_id_cache: dict[str, dict[str, str]] = {}  # per mailbox: label ids differ between accounts
 
 
-async def mark_processed(message_id: str) -> None:
+async def mark_processed(user: str, message_id: str) -> None:
     """Add the ProcureGraph/Processed label (gmail.modify)."""
     try:
-        if PROCESSED_LABEL not in _label_id_cache:
-            labels = await _call(lambda svc: svc.users().labels().list(userId="me").execute())
+        cache = _label_id_cache.setdefault(user, {})
+        if PROCESSED_LABEL not in cache:
+            labels = await _call(user, lambda svc: svc.users().labels().list(userId="me").execute())
             for lb in labels.get("labels", []):
                 if lb["name"] == PROCESSED_LABEL:
-                    _label_id_cache[PROCESSED_LABEL] = lb["id"]
-            if PROCESSED_LABEL not in _label_id_cache:
-                created = await _call(
+                    cache[PROCESSED_LABEL] = lb["id"]
+            if PROCESSED_LABEL not in cache:
+                created = await _call(user,
                     lambda svc: svc.users()
                     .labels()
                     .create(
@@ -450,9 +468,9 @@ async def mark_processed(message_id: str) -> None:
                     )
                     .execute()
                 )
-                _label_id_cache[PROCESSED_LABEL] = created["id"]
-        label_id = _label_id_cache[PROCESSED_LABEL]
-        await _call(
+                cache[PROCESSED_LABEL] = created["id"]
+        label_id = cache[PROCESSED_LABEL]
+        await _call(user,
             lambda svc: svc.users()
             .messages()
             .modify(userId="me", id=message_id, body={"addLabelIds": [label_id]})

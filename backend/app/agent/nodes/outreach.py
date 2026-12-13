@@ -123,7 +123,7 @@ async def send_one(
             row_id = row.id
 
     try:
-        res = await gmail_service.send_message(to, subject, body)
+        res = await gmail_service.send_message(to, subject, body, owner=await gmail_service.rfq_owner(rfq_id))
     except Exception as exc:
         async with session_scope() as s:
             row = await s.get(SentThread, row_id)

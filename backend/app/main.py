@@ -4,12 +4,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
 
 from app.agent import runner
 from app.api import alerts, auth, rfqs
+from app.api.deps import session_user
 from app.config import get_settings
 from app.db.session import close_db, open_checkpointer, ping_db
 from app.services import gmail_listener, gmail_service
@@ -43,7 +48,20 @@ async def lifespan(app: FastAPI):
     await close_db()
 
 
+if settings.cookie_secure and settings.session_secret == "dev-insecure-change-me":
+    raise RuntimeError("Set SESSION_SECRET to a long random value before serving over HTTPS.")
+
 app = FastAPI(title="ProcureGraph", version="1.0.0", lifespan=lifespan)
+# Signed session cookie holding the signed-in user's email. Lax: sent on the Google redirect back, not on
+# cross-site POSTs. Secure whenever the site is served over HTTPS.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.session_secret,
+    session_cookie="pg_session",
+    max_age=60 * 60 * 24 * 30,
+    same_site="lax",
+    https_only=settings.cookie_secure,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url, "http://127.0.0.1:5173"],
@@ -57,11 +75,11 @@ app.include_router(alerts.router)
 
 
 @app.get("/api/health")
-async def health():
+async def health(request: Request):
     s = get_settings()
     db_ok = await ping_db() if s.database_url else False
     try:
-        gmail = await gmail_service.connection_status() if db_ok else {"connected": False}
+        gmail = await gmail_service.connection_status(session_user(request)) if db_ok else {"connected": False}
     except Exception as exc:
         gmail = {"connected": False, "error": str(exc)}
     return {
@@ -80,3 +98,21 @@ async def health():
             "sandbox_only": s.sandbox_only,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Production: serve the built frontend from the same origin as the API, so the session cookie
+# is first-party. In development Vite serves the frontend and proxies /api here instead.
+# ---------------------------------------------------------------------------
+DIST = Path(settings.frontend_dist) if settings.frontend_dist else None
+if DIST and (DIST / "index.html").is_file():
+    app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.startswith("api/"):
+            raise HTTPException(404)
+        f = (DIST / path).resolve()
+        if path and f.is_file() and DIST.resolve() in f.parents:
+            return FileResponse(f)
+        return FileResponse(DIST / "index.html")
