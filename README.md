@@ -14,6 +14,17 @@ ProcureGraph turns a plain-English bulk purchase request into a full RFQ cycle:
 
 The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostgresSaver`), so an RFQ can wait days for vendor replies and survive restarts.
 
+It is multi-user: each person signs in with their own Google account, sends from their own Gmail, and sees
+only their own requests, quotes and alerts (see [Accounts and data isolation](#accounts-and-data-isolation)).
+
+### What a user sees
+
+| Page | Purpose |
+|---|---|
+| `/` | Landing page: how it works, features, pricing, FAQ |
+| `/start` | Onboarding: **Continue with Google** (sign-in + Gmail access), then the first requirement |
+| `/app` | Workspace: requests, vendor approval, quote comparison, exceptions, live alerts. Requires sign-in |
+
 ---
 
 ## Stack
@@ -27,7 +38,24 @@ The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostg
 | Email | Gmail API (OAuth 2.0: `gmail.send`, `gmail.readonly`, `gmail.modify`) |
 | Parsing | pdfplumber, pypdf, openpyxl, pandas, BeautifulSoup |
 | DB | PostgreSQL (Neon) |
-| UI | React + Vite + TypeScript + Tailwind, framer-motion, react-three-fiber |
+| UI | React 18 + Vite + TypeScript + Tailwind v4, `motion`, lucide-react |
+| Deploy | One Docker image (API serves the built frontend), Render blueprint |
+
+### Project layout
+
+```
+backend/
+  app/agent/        LangGraph graph, state, runner; nodes/ = intake, discovery, outreach, parser, evaluator
+  app/api/          FastAPI routes: auth (sign-in/session), rfqs, alerts; deps.py = current user + ownership
+  app/services/     gmail_service, gmail_listener, search_service, alert_service
+  app/db/           SQLAlchemy models and session; alembic/ = migrations
+  tests/            pytest suite
+frontend/src/
+  pages/            Landing, Onboarding, Dashboard
+  components/       workspace panels; components/ui = design primitives and the landing hero
+  config/pricing.ts plans shown on the landing page
+Dockerfile, render.yaml   production image and Render blueprint
+```
 
 ---
 
@@ -42,7 +70,7 @@ The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostg
      - `https://www.googleapis.com/auth/gmail.send`
      - `https://www.googleapis.com/auth/gmail.readonly`
      - `https://www.googleapis.com/auth/gmail.modify`
-   - **Audience → Test users**: add the Gmail address you will connect. While the app is in *Testing*, only test users can authorize. Refresh tokens for apps in Testing expire after 7 days, so reconnect weekly or publish the app.
+   - **Audience → Test users**: add the Gmail address of every person who will sign in (up to 100). While the app is in *Testing*, only test users can authorize, and their Google access expires after 7 days, so they sign in again weekly. See [Known limitations](#known-limitations).
 4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
    - Application type: **Web application**.
    - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback` (add the production one when you deploy, see §5)
@@ -59,7 +87,9 @@ The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostg
   ```
   → `ENCRYPTION_KEY`. Also set `SESSION_SECRET` to any long random string.
 
-## 3. Run
+## 3. Run locally
+
+Requires Python 3.11 and Node 22+.
 
 ```powershell
 cd backend
@@ -76,9 +106,33 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:5173>, click **Connect Gmail**, and create your first RFQ.
+Open <http://localhost:5173>, click **Start free**, then **Continue with Google**, and describe your first purchase.
+Use `localhost`, not `127.0.0.1`: the sign-in cookie is set for `localhost`.
 
-> **Sandbox Safe Mode** (on by default): every RFQ is delivered to the redirect address you enter instead of the real vendor, with the intended recipient noted in the body. Reply to those emails yourself, with tables, CSVs or PDFs attached, to exercise the full send → receive → parse pipeline without contacting real companies. Turn it off only when you're ready to email live vendors.
+> **Sandbox mode** (on by default): every RFQ is delivered to your own inbox instead of the real vendor, with
+> the intended recipient noted in the body. Reply to those emails yourself, with tables, CSVs or PDFs attached,
+> to exercise the full send → receive → parse pipeline without contacting real companies.
+>
+> `SANDBOX_ONLY=true` (the default in `.env.example` and `render.yaml`) locks sandbox mode on for every user:
+> the server refuses live sending and only lets each user send to their own Gmail address. Set it to `false`
+> only when you deliberately want to email real vendors.
+
+### Configuration
+
+All settings live in `backend/.env` (template: `.env.example`).
+
+| Variable | What it does |
+|---|---|
+| `DATABASE_URL` | Postgres connection string (`sslmode=require` for Neon) |
+| `ENCRYPTION_KEY` | Fernet key that encrypts Gmail tokens at rest. Changing it invalidates stored tokens |
+| `SESSION_SECRET` | Signs the sign-in cookie. Required (long, random) when served over HTTPS |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` | LLM access and model choice |
+| `TAVILY_API_KEY`, `MAX_VENDORS` | Vendor search and how many vendors to shortlist |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Google sign-in / Gmail OAuth client |
+| `FRONTEND_URL` | Where users open the app; an `https://` value makes the cookie Secure |
+| `FRONTEND_DIST` | Production only: built frontend folder served by the API (set by the Dockerfile) |
+| `SANDBOX_ONLY`, `SANDBOX_ALLOWED_RECIPIENTS` | Live-send lock and extra test inboxes (keep the list empty on a shared server) |
+| `GMAIL_POLL_SECONDS` | How often each connected mailbox is checked for replies |
 
 ## 4. Tests
 
@@ -87,13 +141,36 @@ cd backend
 .venv\Scripts\python -m pytest -q
 ```
 
+```powershell
+cd frontend
+npx tsc -b
+npm run build
+```
+
+The backend suite covers parsing (every format), sanitizing, landed-cost maths, evaluator rules, idempotent
+sending and the send lock, including that one user's run can never email another user's inbox.
+
 ## 5. Deploy (one service on Render)
 
 The API serves the built frontend from the same origin, so the whole app is one Docker service
 (`Dockerfile`). It needs an always-on instance, because the Gmail listener polls in the background and
 an RFQ can wait days for replies. Serverless platforms such as Vercel don't fit the API.
 
-1. On <https://render.com>: **New → Blueprint**, pick this repository. `render.yaml` defines the service.
+To try the production image locally first:
+
+```powershell
+docker build -t procuregraph .
+```
+
+```powershell
+docker run --rm -p 8010:8000 --env-file backend/.env -e FRONTEND_URL=http://localhost:8010 procuregraph
+```
+
+Then open <http://localhost:8010/api/health>. Sign-in won't complete there unless that callback URL is also
+registered in Google, but everything else can be checked.
+
+1. On <https://render.com>: **New → Blueprint**, pick this repository. `render.yaml` defines the service
+   (Starter plan, always on; the free plan sleeps and would stop the reply listener).
 2. Render asks for the secret values. Paste them from your `backend/.env`:
    - Reuse the same `ENCRYPTION_KEY` if you point at the same Neon database, so stored Gmail tokens still decrypt.
    - Set `FRONTEND_URL` to the service URL, e.g. `https://procuregraph.onrender.com`.
@@ -105,6 +182,10 @@ an RFQ can wait days for replies. Serverless platforms such as Vercel don't fit 
 4. In **Audience → Test users**, add each person who should be able to sign in (up to 100 while in Testing).
 
 The container runs `alembic upgrade head` on every start, so schema changes apply on deploy.
+Check <https://your-service/api/health> afterwards: `status` should be `ok` and every `config` flag `true`.
+
+Run **one instance only** (the blueprint does). Sign-in state, the per-request locks and the live alert
+fan-out are kept in process memory; see [Known limitations](#known-limitations).
 
 **Opening it to anyone with a Google account.** `gmail.readonly` and `gmail.modify` are *restricted* scopes.
 Before strangers can sign in without being listed as test users, Google must verify the app. That
@@ -128,3 +209,13 @@ includes a third-party security assessment (CASA). Until then the app works for 
 - Gmail access/refresh tokens are Fernet-encrypted at rest.
 - `UNIQUE(rfq_id, vendor_id)` on `sent_threads` is claimed *before* `messages.send`, so retries never double-send.
 - Every inbound message, detected format, extracted quote JSON and human approval is written to the audit tables.
+
+## Known limitations
+
+- **Google verification.** Restricted Gmail scopes mean only listed test users (max 100) can sign in until
+  Google verifies the app, and test users' access expires after 7 days.
+- **Single instance.** OAuth sign-in state, per-RFQ locks and SSE alert fan-out live in memory. Scaling to
+  several instances would need them moved to Postgres or Redis.
+- **Plans are display only.** The Free and Pro plans on the landing page (`frontend/src/config/pricing.ts`)
+  aren't enforced and there is no billing yet.
+- **Gmail only.** Sign-in and sending use Google accounts; Outlook/Microsoft 365 isn't supported.
