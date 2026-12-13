@@ -1,0 +1,52 @@
+# --- Web / API ---
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sse-starlette>=2.1
+httpx>=0.27
+python-multipart>=0.0.9
+
+# --- Config / validation ---
+pydantic>=2.7
+pydantic-settings>=2.3
+email-validator>=2.1
+
+# --- Database ---
+sqlalchemy[asyncio]>=2.0.30
+asyncpg>=0.29
+alembic>=1.13
+psycopg[binary,pool]>=3.2
+
+# --- Agent orchestration ---
+langgraph>=1.0
+langgraph-checkpoint-postgres>=3.0
+langchain-core>=1.0
+langchain-google-genai>=4.0
+tenacity>=8.3
+
+# --- Live vendor discovery ---
+tavily-python>=0.5
+tldextract>=5.1
+
+# --- Gmail ---
+google-api-python-client>=2.130
+google-auth>=2.30
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
+
+# --- Security ---
+cryptography>=42
+itsdangerous>=2.2
+
+# --- Polymorphic document parsing ---
+pdfplumber>=0.11
+pypdf>=4.2
+openpyxl>=3.1
+pandas>=2.2
+tabulate>=0.9
+beautifulsoup4>=4.12
+lxml>=5.2
+
+# --- Tests ---
+pytest>=8.2
+pytest-asyncio>=0.23
+reportlab>=4.2

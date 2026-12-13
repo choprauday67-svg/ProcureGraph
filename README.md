@@ -1,0 +1,95 @@
+# ProcureGraph
+
+**Autonomous B2B Sourcing & Quote Orchestration.**
+
+ProcureGraph turns a plain-English bulk purchase request into a full RFQ cycle:
+
+1. **Parse** the request into a validated `RFQSpec` (Gemini structured output).
+2. **Discover** real B2B vendors with live Tavily web search. No seeded vendor data.
+3. **Pause for you** (Checkpoint 1) to approve vendors and edit contact emails.
+4. **Send** tailored RFQ emails through *your* Gmail account, tagged `[PG-XXXX]`, idempotent per vendor.
+5. **Listen** to Gmail for replies, download bodies and attachments, and raise live alerts.
+6. **Parse** any reply format (prose, HTML/Markdown tables, JSON, CSV, PDF, XLSX) into one `NormalizedQuote` schema.
+7. **Evaluate** quotes against budget, deadline and required fields. Exceptions pause for you (Checkpoint 2) with a drafted follow-up.
+
+The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostgresSaver`), so an RFQ can wait days for vendor replies and survive restarts.
+
+---
+
+## Stack
+
+| Layer | Tech |
+|---|---|
+| API | FastAPI, Pydantic v2, SQLAlchemy 2 (async) + asyncpg, Alembic |
+| Agent | LangGraph + `langgraph-checkpoint-postgres` |
+| LLM | Google Gemini (`langchain-google-genai`) |
+| Search | Tavily |
+| Email | Gmail API (OAuth 2.0: `gmail.send`, `gmail.readonly`, `gmail.modify`) |
+| Parsing | pdfplumber, pypdf, openpyxl, pandas, BeautifulSoup |
+| DB | PostgreSQL (Neon) |
+| UI | React + Vite + TypeScript + Tailwind, framer-motion, react-three-fiber |
+
+---
+
+## 1. Google Cloud Console: Gmail OAuth 2.0 setup
+
+1. Go to <https://console.cloud.google.com/> and create (or select) a project, e.g. `procuregraph`.
+2. **APIs & Services → Library** → search **Gmail API** → **Enable**.
+3. **APIs & Services → OAuth consent screen** (Google Auth Platform → Branding / Audience / Data access):
+   - User type: **External** (or Internal if you're on Google Workspace).
+   - App name `ProcureGraph`, your support email, developer contact email.
+   - **Data access → Add scopes**:
+     - `https://www.googleapis.com/auth/gmail.send`
+     - `https://www.googleapis.com/auth/gmail.readonly`
+     - `https://www.googleapis.com/auth/gmail.modify`
+   - **Audience → Test users**: add the Gmail address you will connect. While the app is in *Testing*, only test users can authorize. Refresh tokens for apps in Testing expire after 7 days, so reconnect weekly or publish the app.
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
+   - Application type: **Web application**.
+   - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback`
+   - Copy the **Client ID** and **Client secret** into `backend/.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`).
+
+## 2. Other keys
+
+- **Gemini**: <https://aistudio.google.com/apikey> → `GEMINI_API_KEY`.
+- **Tavily**: <https://app.tavily.com/> → `TAVILY_API_KEY`.
+- **Database**: a Neon project (or any Postgres 14+) → `DATABASE_URL` with `sslmode=require`.
+- **Encryption**:
+  ```powershell
+  backend\.venv\Scripts\python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  ```
+  → `ENCRYPTION_KEY`. Also set `SESSION_SECRET` to any long random string.
+
+## 3. Run
+
+```powershell
+cd backend
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+copy ..\.env.example .env   # then fill it in
+.venv\Scripts\alembic upgrade head
+.venv\Scripts\python run.py
+```
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Open <http://localhost:5173>, click **Connect Gmail**, and create your first RFQ.
+
+> **Sandbox Safe Mode** (on by default): every RFQ is delivered to the redirect address you enter instead of the real vendor, with the intended recipient noted in the body. Reply to those emails yourself, with tables, CSVs or PDFs attached, to exercise the full send → receive → parse pipeline without contacting real companies. Turn it off only when you're ready to email live vendors.
+
+## 4. Tests
+
+```powershell
+cd backend
+.venv\Scripts\python -m pytest -q
+```
+
+## Security notes
+
+- Vendor emails and attachments are untrusted. They are sanitized, wrapped in `<untrusted_vendor_payload>` tags, sent to an LLM with no tools bound, and graph routing is decided by code over typed fields only.
+- Gmail access/refresh tokens are Fernet-encrypted at rest.
+- `UNIQUE(rfq_id, vendor_id)` on `sent_threads` is claimed *before* `messages.send`, so retries never double-send.
+- Every inbound message, detected format, extracted quote JSON and human approval is written to the audit tables.
