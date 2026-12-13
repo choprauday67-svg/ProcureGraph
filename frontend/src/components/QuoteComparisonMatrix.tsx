@@ -1,0 +1,175 @@
+import { Fragment, useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import { ChevronDown, FileSpreadsheet, FileText, FileJson, Mail, Table2, Layers, Trophy } from "lucide-react";
+import type { NormalizedQuote, RFQDetail, SourceFormat } from "../api/client";
+import { FIELD_LABEL, FORMAT_LABEL, QUOTE_STATUS_LABEL, cx, money, timeAgo } from "../lib/format";
+import { Badge, Empty, Panel } from "./ui";
+
+const FORMAT_ICON: Record<SourceFormat, typeof Mail> = {
+  unstructured_text: Mail,
+  json: FileJson,
+  csv: FileSpreadsheet,
+  html_table: Table2,
+  pdf: FileText,
+  excel: FileSpreadsheet,
+  mixed: Layers,
+};
+
+function latestPerVendor(quotes: NormalizedQuote[]) {
+  const m = new Map<string, NormalizedQuote>();
+  for (const q of quotes) {
+    const prev = m.get(q.vendor_id);
+    if (!prev || prev.created_at < q.created_at) m.set(q.vendor_id, q);
+  }
+  return [...m.values()];
+}
+
+export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const spec = rfq.rfq_spec;
+  const budget = spec.target_budget_per_unit ?? null;
+  const deadline = spec.deadline_days ?? null;
+
+  const rows = useMemo(() => {
+    const list = latestPerVendor(rfq.quotes);
+    return list.sort((a, b) => {
+      if (a.quote_status === "declined" && b.quote_status !== "declined") return 1;
+      if (b.quote_status === "declined" && a.quote_status !== "declined") return -1;
+      return (a.total_landed_cost ?? Infinity) - (b.total_landed_cost ?? Infinity);
+    });
+  }, [rfq.quotes]);
+
+  const best = rows.find((r) => r.total_landed_cost != null && r.quote_status !== "declined" && r.specs_matched) ?? rows.find((r) => r.total_landed_cost != null && r.quote_status !== "declined");
+  const awaiting = rfq.sent_threads.filter((t) => t.status === "SENT" && !rows.some((r) => r.vendor_id === t.vendor_id));
+  const vendorName = (id: string) => rfq.vendors.find((v) => v.vendor_id === id)?.name ?? "Vendor";
+
+  return (
+    <Panel
+      title={
+        <span className="flex flex-wrap items-center gap-2">
+          Quotes
+          <span className="num text-sm font-normal text-ink-muted">{rows.length} of {rfq.sent_threads.filter((t) => t.status === "SENT").length} replied</span>
+        </span>
+      }
+      actions={
+        best?.total_landed_cost != null && (
+          <Badge tone="emerald">
+            <Trophy className="size-3.5" aria-hidden /> Best landed: <span className="num">{money(best.total_landed_cost, best.currency, true)}</span>
+          </Badge>
+        )
+      }
+    >
+      {rows.length === 0 ? (
+        <Empty icon={<Mail className="size-8" />} title="No replies yet">
+          We check your Gmail every 30 seconds. Replies can be plain text, a table, JSON, CSV, or an attached PDF or Excel file.
+        </Empty>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[1080px] text-sm">
+            <thead className="text-left text-[12px] text-ink-faint">
+              <tr className="border-b border-line">
+                <th className="sticky left-0 z-[1] bg-surface px-4 py-2 font-medium">Vendor</th>
+                <th className="px-2 py-2 font-medium">Status</th>
+                <th className="px-2 py-2 text-right font-medium">Unit price</th>
+                <th className="px-2 py-2 text-right font-medium">Tax</th>
+                <th className="px-2 py-2 text-right font-medium">Shipping</th>
+                <th className="px-2 py-2 text-right font-medium">Landed total</th>
+                <th className="px-2 py-2 text-right font-medium">Lead time</th>
+                <th className="px-2 py-2 font-medium">Warranty</th>
+                <th className="px-2 py-2 font-medium">Payment</th>
+                <th className="px-2 py-2 font-medium">Source</th>
+                <th className="w-10 px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((q, i) => {
+                const isBest = best?.quote_id === q.quote_id;
+                const overBudget = budget != null && q.unit_price != null && q.unit_price > budget;
+                const late = deadline != null && q.lead_time_days != null && q.lead_time_days > deadline;
+                const Icon = FORMAT_ICON[q.source_format];
+                const expanded = open === q.quote_id;
+                return (
+                  <Fragment key={q.quote_id}>
+                    <motion.tr
+                      initial={{ opacity: 0, backgroundColor: "rgba(16,185,129,0.18)" }}
+                      animate={{ opacity: 1, backgroundColor: isBest ? "rgba(16,185,129,0.06)" : "rgba(0,0,0,0)" }}
+                      transition={{ duration: 1.2, delay: i * 0.04 }}
+                      className={cx("border-b border-line/60", q.quote_status === "declined" && "opacity-55", isBest && "shadow-[inset_3px_0_0_#10b981]")}
+                    >
+                      <td className={cx("sticky left-0 z-[1] bg-surface px-4 py-3", isBest && "shadow-[inset_3px_0_0_#10b981]")}>
+                        <div className="flex items-center gap-2 font-medium">
+                          {q.vendor_name}
+                          {isBest && <Badge tone="emerald">Best landed cost</Badge>}
+                        </div>
+                        <div className="text-[11px] text-ink-faint">{timeAgo(q.created_at)}</div>
+                      </td>
+                      <td className="px-2 py-3">
+                        <Badge tone={q.quote_status === "complete_quote" ? "emerald" : q.quote_status === "declined" ? "muted" : "amber"}>
+                          {QUOTE_STATUS_LABEL[q.quote_status]}
+                        </Badge>
+                      </td>
+                      <td className={cx("num px-2 py-3 text-right", overBudget && "text-amber-soft")}>
+                        {money(q.unit_price, q.currency)}
+                        {overBudget && budget && <div className="text-[11px]">+{(((q.unit_price! - budget) / budget) * 100).toFixed(1)}% vs budget</div>}
+                      </td>
+                      <td className="num px-2 py-3 text-right">{q.tax_rate_percent != null ? `${q.tax_rate_percent}%` : "—"}</td>
+                      <td className="num px-2 py-3 text-right">{money(q.shipping_cost, q.currency)}</td>
+                      <td className={cx("num px-2 py-3 text-right font-semibold", isBest ? "text-emerald-soft" : "text-ink")}>{money(q.total_landed_cost, q.currency)}</td>
+                      <td className={cx("num px-2 py-3 text-right", late && "text-amber-soft")}>{q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}</td>
+                      <td className="max-w-[160px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.warranty_terms ?? ""}>{q.warranty_terms ?? "—"}</td>
+                      <td className="max-w-[140px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.payment_terms ?? ""}>{q.payment_terms ?? "—"}</td>
+                      <td className="px-2 py-3">
+                        <Badge tone="indigo"><Icon className="size-3.5" aria-hidden />{FORMAT_LABEL[q.source_format]}</Badge>
+                        <div className="num mt-1 text-[11px] text-ink-faint">{Math.round(q.confidence_score * 100)}% sure</div>
+                      </td>
+                      <td className="px-2 py-3">
+                        <button
+                          onClick={() => setOpen(expanded ? null : q.quote_id)}
+                          aria-expanded={expanded}
+                          aria-label={`Details for ${q.vendor_name}`}
+                          className="grid size-8 cursor-pointer place-items-center rounded-md text-ink-muted hover:bg-raised hover:text-ink"
+                        >
+                          <ChevronDown className={cx("size-4 transition-transform", expanded && "rotate-180")} />
+                        </button>
+                      </td>
+                    </motion.tr>
+                    {expanded && (
+                      <tr className="border-b border-line/60 bg-canvas/50">
+                        <td colSpan={11} className="px-4 py-3 text-[13px]">
+                          <div className="grid gap-4 md:grid-cols-3">
+                            <div>
+                              <p className="mb-1 text-ink-faint">Specs</p>
+                              <p>{q.specs_matched ? "Meets every listed spec" : "Doesn't confirm all specs"}</p>
+                            </div>
+                            <div>
+                              <p className="mb-1 text-ink-faint">Missing</p>
+                              <p>{q.missing_fields.length ? q.missing_fields.map((f) => FIELD_LABEL[f] ?? f).join(", ") : "Nothing"}</p>
+                            </div>
+                            <div>
+                              <p className="mb-1 text-ink-faint">Notes</p>
+                              {q.anomalies_or_notes.length ? (
+                                <ul className="list-disc space-y-0.5 pl-4 text-ink-muted">{q.anomalies_or_notes.map((n) => <li key={n}>{n}</li>)}</ul>
+                              ) : (
+                                <p className="text-ink-muted">None</p>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+              {awaiting.map((t) => (
+                <tr key={t.vendor_id} className="border-b border-line/60 text-ink-faint">
+                  <td className="sticky left-0 z-[1] bg-surface px-4 py-3">{vendorName(t.vendor_id)}</td>
+                  <td className="px-2 py-3" colSpan={10}>{rfq.status === "COMPLETED" ? `No reply (RFQ sent ${timeAgo(t.sent_at)})` : `Waiting for a reply, sent ${timeAgo(t.sent_at)}`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Panel>
+  );
+}

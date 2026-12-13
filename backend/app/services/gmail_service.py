@@ -1,0 +1,461 @@
+"""Gmail OAuth 2.0 flow, encrypted token storage, sending, thread polling and attachment extraction.
+
+All google-api-python-client calls are blocking, so they run in worker threads. A fresh service
+object is built per call because httplib2 is not thread-safe.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import secrets
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr, parsedate_to_datetime
+from typing import Any, Optional
+
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from sqlalchemy import delete, select
+
+from app.config import GMAIL_SCOPES, decrypt, encrypt, get_settings
+from app.db.models import OAuthToken
+from app.db.session import session_scope
+
+log = logging.getLogger(__name__)
+
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+PROCESSED_LABEL = "ProcureGraph/Processed"
+MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+OUTBOUND_HEADER = "X-ProcureGraph-Outbound"
+
+
+class GmailNotConnected(RuntimeError):
+    pass
+
+
+class SandboxViolation(RuntimeError):
+    """Raised when SANDBOX_ONLY is on and a send targets anyone but an allowed test inbox."""
+
+
+def sandbox_allowed(recipient: str, connected_email: str) -> bool:
+    s = get_settings()
+    if not s.sandbox_only:
+        return True
+    addr = parseaddr(recipient)[1].lower()
+    return addr == connected_email.lower() or addr in s.sandbox_allowlist
+
+
+# ---------------------------------------------------------------------------
+# OAuth flow
+# ---------------------------------------------------------------------------
+# state nonce -> (PKCE code_verifier, created_at). Single-process app, so memory is fine.
+_pending_states: dict[str, tuple[Optional[str], float]] = {}
+_STATE_TTL = 600
+
+
+def _client_config() -> dict:
+    s = get_settings()
+    if not s.gmail_configured:
+        raise RuntimeError("GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured")
+    return {
+        "web": {
+            "client_id": s.google_client_id,
+            "client_secret": s.google_client_secret,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": TOKEN_URI,
+            "redirect_uris": [s.google_redirect_uri],
+        }
+    }
+
+
+def _new_flow(state: Optional[str] = None) -> Flow:
+    flow = Flow.from_client_config(_client_config(), scopes=GMAIL_SCOPES, state=state)
+    flow.redirect_uri = get_settings().google_redirect_uri
+    return flow
+
+
+def build_auth_url() -> str:
+    now = time.time()
+    for k, (_, ts) in list(_pending_states.items()):
+        if now - ts > _STATE_TTL:
+            _pending_states.pop(k, None)
+    state = secrets.token_urlsafe(24)
+    flow = _new_flow(state=state)
+    url, _ = flow.authorization_url(
+        access_type="offline", prompt="consent", include_granted_scopes="true"
+    )
+    _pending_states[state] = (getattr(flow, "code_verifier", None), now)
+    return url
+
+
+async def exchange_code(code: str, state: str) -> str:
+    """Exchange the auth code, persist encrypted tokens, return the connected Gmail address."""
+    entry = _pending_states.pop(state, None)
+    if entry is None or time.time() - entry[1] > _STATE_TTL:
+        raise ValueError("Invalid or expired OAuth state")
+    verifier = entry[0]
+
+    def _exchange() -> tuple[Credentials, dict]:
+        flow = _new_flow(state=state)
+        if verifier:
+            flow.code_verifier = verifier
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        svc = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        profile = svc.users().getProfile(userId="me").execute()
+        return creds, profile
+
+    creds, profile = await asyncio.to_thread(_exchange)
+    email = profile["emailAddress"].lower()
+    async with session_scope() as s:
+        # single-tenant: one connected mailbox at a time
+        await s.execute(delete(OAuthToken).where(OAuthToken.user_email != email))
+        row = await s.get(OAuthToken, email)
+        if row is None:
+            row = OAuthToken(user_email=email)
+            s.add(row)
+        row.enc_access_token = encrypt(creds.token)
+        if creds.refresh_token:
+            row.enc_refresh_token = encrypt(creds.refresh_token)
+        row.expiry = creds.expiry.replace(tzinfo=timezone.utc) if creds.expiry else None
+        row.scopes = list(creds.scopes or GMAIL_SCOPES)
+        row.last_history_id = str(profile.get("historyId"))
+    log.info("Gmail connected: %s", email)
+    return email
+
+
+async def connection_status() -> dict[str, Any]:
+    async with session_scope() as s:
+        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+    if row is None:
+        return {"connected": False, "configured": get_settings().gmail_configured}
+    return {
+        "connected": bool(row.enc_refresh_token),
+        "configured": get_settings().gmail_configured,
+        "email": row.user_email,
+        "connected_at": row.connected_at.isoformat() if row.connected_at else None,
+        "scopes": row.scopes,
+    }
+
+
+async def disconnect() -> None:
+    async with session_scope() as s:
+        rows = (await s.execute(select(OAuthToken))).scalars().all()
+        for row in rows:
+            token = decrypt(row.enc_refresh_token) or decrypt(row.enc_access_token)
+            if token:
+                try:
+                    import httpx
+
+                    async with httpx.AsyncClient(timeout=10) as c:
+                        await c.post("https://oauth2.googleapis.com/revoke", params={"token": token})
+                except Exception as exc:  # best effort
+                    log.warning("Token revoke failed: %s", exc)
+            await s.delete(row)
+
+
+# ---------------------------------------------------------------------------
+# Credentials
+# ---------------------------------------------------------------------------
+async def get_connected_email() -> Optional[str]:
+    async with session_scope() as s:
+        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        return row.user_email if row else None
+
+
+async def _load_credentials() -> tuple[str, Credentials]:
+    s_ = get_settings()
+    async with session_scope() as s:
+        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        if row is None or not row.enc_refresh_token:
+            raise GmailNotConnected("Gmail is not connected")
+        creds = Credentials(
+            token=decrypt(row.enc_access_token),
+            refresh_token=decrypt(row.enc_refresh_token),
+            token_uri=TOKEN_URI,
+            client_id=s_.google_client_id,
+            client_secret=s_.google_client_secret,
+            scopes=row.scopes or GMAIL_SCOPES,
+        )
+        if row.expiry:
+            creds.expiry = row.expiry.astimezone(timezone.utc).replace(tzinfo=None)
+        email = row.user_email
+
+    if not creds.valid:
+        old = creds.token
+        await asyncio.to_thread(creds.refresh, Request())
+        if creds.token != old:
+            async with session_scope() as s:
+                row = await s.get(OAuthToken, email)
+                if row:
+                    row.enc_access_token = encrypt(creds.token)
+                    row.expiry = creds.expiry.replace(tzinfo=timezone.utc) if creds.expiry else None
+                    if creds.refresh_token:
+                        row.enc_refresh_token = encrypt(creds.refresh_token)
+    return email, creds
+
+
+async def _call(fn) -> Any:
+    """Run fn(service) in a thread with fresh credentials."""
+    _, creds = await _load_credentials()
+
+    def _run():
+        svc = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        return fn(svc)
+
+    return await asyncio.to_thread(_run)
+
+
+# ---------------------------------------------------------------------------
+# Sending
+# ---------------------------------------------------------------------------
+@dataclass
+class SentResult:
+    gmail_message_id: str
+    gmail_thread_id: str
+    rfc822_message_id: str
+
+
+async def send_message(
+    to: str,
+    subject: str,
+    body: str,
+    *,
+    thread_id: Optional[str] = None,
+    in_reply_to: Optional[str] = None,
+) -> SentResult:
+    sender, _ = await _load_credentials()
+    # Hard safety lock, enforced at the only place mail leaves the app.
+    if not sandbox_allowed(to, sender):
+        raise SandboxViolation(
+            f"SANDBOX_ONLY is on: refusing to email {to}. Only {sender} or SANDBOX_ALLOWED_RECIPIENTS may receive mail."
+        )
+    msg = EmailMessage()
+    msg["To"] = to
+    msg["From"] = sender
+    msg["Subject"] = subject
+    domain = sender.split("@", 1)[-1] or "procuregraph.local"
+    message_id = make_msgid(idstring="procuregraph", domain=domain)
+    msg["Message-ID"] = message_id
+    msg[OUTBOUND_HEADER] = "1"  # lets the listener ignore our own mail even when sandbox == own inbox
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+    msg.set_content(body)
+
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    payload: dict[str, Any] = {"raw": raw}
+    if thread_id:
+        payload["threadId"] = thread_id
+
+    resp = await _call(lambda svc: svc.users().messages().send(userId="me", body=payload).execute())
+    # Gmail may rewrite Message-ID; read back the real one for reply correlation.
+    rfc_id = message_id
+    try:
+        meta = await _call(
+            lambda svc: svc.users()
+            .messages()
+            .get(userId="me", id=resp["id"], format="metadata", metadataHeaders=["Message-ID"])
+            .execute()
+        )
+        for h in meta.get("payload", {}).get("headers", []):
+            if h["name"].lower() == "message-id":
+                rfc_id = h["value"]
+    except HttpError as exc:
+        log.warning("Could not read back Message-ID: %s", exc)
+    return SentResult(resp["id"], resp["threadId"], rfc_id)
+
+
+# ---------------------------------------------------------------------------
+# Receiving
+# ---------------------------------------------------------------------------
+@dataclass
+class AttachmentData:
+    filename: str
+    mime_type: str
+    size: int
+    data: bytes
+
+
+@dataclass
+class FullMessage:
+    id: str
+    thread_id: str
+    from_addr: str
+    from_email: str
+    to: str
+    subject: str
+    date: Optional[datetime]
+    label_ids: list[str]
+    is_own_outbound: bool = False
+    body_text: str = ""
+    body_html: str = ""
+    attachments: list[AttachmentData] = field(default_factory=list)
+
+
+async def get_history_cursor() -> tuple[str, Optional[str]]:
+    async with session_scope() as s:
+        row = (await s.execute(select(OAuthToken).limit(1))).scalar_one_or_none()
+        if row is None:
+            raise GmailNotConnected("Gmail is not connected")
+        return row.user_email, row.last_history_id
+
+
+async def save_history_cursor(email: str, history_id: str) -> None:
+    async with session_scope() as s:
+        row = await s.get(OAuthToken, email)
+        if row:
+            row.last_history_id = history_id
+
+
+async def list_new_message_ids(since_history_id: Optional[str]) -> tuple[list[str], Optional[str]]:
+    """Return (message ids added since cursor, new cursor). Falls back to a subject search if history expired."""
+    if since_history_id:
+        try:
+            ids: list[str] = []
+            page_token = None
+            latest = since_history_id
+            while True:
+                def _page(svc, pt=page_token):
+                    return (
+                        svc.users()
+                        .history()
+                        .list(
+                            userId="me",
+                            startHistoryId=since_history_id,
+                            historyTypes=["messageAdded"],
+                            pageToken=pt,
+                        )
+                        .execute()
+                    )
+
+                resp = await _call(_page)
+                for h in resp.get("history", []):
+                    for added in h.get("messagesAdded", []):
+                        ids.append(added["message"]["id"])
+                latest = resp.get("historyId", latest)
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+            return list(dict.fromkeys(ids)), str(latest)
+        except HttpError as exc:
+            if exc.resp is None or exc.resp.status != 404:
+                raise
+            log.warning("Gmail historyId expired; falling back to search")
+
+    resp = await _call(
+        lambda svc: svc.users()
+        .messages()
+        .list(userId="me", q='subject:"[PG-" newer_than:14d', maxResults=100)
+        .execute()
+    )
+    profile = await _call(lambda svc: svc.users().getProfile(userId="me").execute())
+    return [m["id"] for m in resp.get("messages", [])], str(profile.get("historyId"))
+
+
+def _b64(data: str) -> bytes:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+async def get_message_full(message_id: str) -> FullMessage:
+    msg = await _call(
+        lambda svc: svc.users().messages().get(userId="me", id=message_id, format="full").execute()
+    )
+    headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+    from_addr = headers.get("from", "")
+    date = None
+    try:
+        date = parsedate_to_datetime(headers["date"]) if headers.get("date") else None
+    except (TypeError, ValueError):
+        pass
+
+    out = FullMessage(
+        id=msg["id"],
+        thread_id=msg["threadId"],
+        from_addr=from_addr,
+        from_email=parseaddr(from_addr)[1].lower(),
+        to=headers.get("to", ""),
+        subject=headers.get("subject", ""),
+        date=date,
+        label_ids=msg.get("labelIds", []),
+        is_own_outbound=OUTBOUND_HEADER.lower() in headers,
+    )
+
+    pending_attachments: list[tuple[str, str, str, int]] = []
+
+    def walk(part: dict) -> None:
+        mime = part.get("mimeType", "")
+        body = part.get("body", {}) or {}
+        filename = part.get("filename") or ""
+        if filename:
+            size = int(body.get("size", 0))
+            if body.get("attachmentId"):
+                pending_attachments.append((filename, mime, body["attachmentId"], size))
+            elif body.get("data"):
+                out.attachments.append(AttachmentData(filename, mime, size, _b64(body["data"])))
+        elif mime == "text/plain" and body.get("data"):
+            out.body_text += _b64(body["data"]).decode("utf-8", errors="replace")
+        elif mime == "text/html" and body.get("data"):
+            out.body_html += _b64(body["data"]).decode("utf-8", errors="replace")
+        for sub in part.get("parts", []) or []:
+            walk(sub)
+
+    walk(msg.get("payload", {}))
+
+    for filename, mime, att_id, size in pending_attachments:
+        if size > MAX_ATTACHMENT_BYTES:
+            log.warning("Skipping oversized attachment %s (%s bytes)", filename, size)
+            continue
+        att = await _call(
+            lambda svc, a=att_id: svc.users()
+            .messages()
+            .attachments()
+            .get(userId="me", messageId=message_id, id=a)
+            .execute()
+        )
+        data = _b64(att.get("data", ""))
+        out.attachments.append(AttachmentData(filename, mime, len(data), data))
+    return out
+
+
+_label_id_cache: dict[str, str] = {}
+
+
+async def mark_processed(message_id: str) -> None:
+    """Add the ProcureGraph/Processed label (gmail.modify)."""
+    try:
+        if PROCESSED_LABEL not in _label_id_cache:
+            labels = await _call(lambda svc: svc.users().labels().list(userId="me").execute())
+            for lb in labels.get("labels", []):
+                if lb["name"] == PROCESSED_LABEL:
+                    _label_id_cache[PROCESSED_LABEL] = lb["id"]
+            if PROCESSED_LABEL not in _label_id_cache:
+                created = await _call(
+                    lambda svc: svc.users()
+                    .labels()
+                    .create(
+                        userId="me",
+                        body={
+                            "name": PROCESSED_LABEL,
+                            "labelListVisibility": "labelShow",
+                            "messageListVisibility": "show",
+                        },
+                    )
+                    .execute()
+                )
+                _label_id_cache[PROCESSED_LABEL] = created["id"]
+        label_id = _label_id_cache[PROCESSED_LABEL]
+        await _call(
+            lambda svc: svc.users()
+            .messages()
+            .modify(userId="me", id=message_id, body={"addLabelIds": [label_id]})
+            .execute()
+        )
+    except HttpError as exc:
+        log.warning("Could not label message %s: %s", message_id, exc)
