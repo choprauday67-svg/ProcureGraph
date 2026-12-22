@@ -20,6 +20,7 @@ def main() -> None:
         loop="none",
         log_level="info",
         proxy_headers=True,
+        timeout_graceful_shutdown=10,  # open live-activity streams never end by themselves
         forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
     )
     asyncio.run(uvicorn.Server(config).serve())

@@ -27,7 +27,7 @@ services:
         sync: false
       - key: GOOGLE_REDIRECT_URI   # FRONTEND_URL + /api/auth/gmail/callback
         sync: false
-      - key: SANDBOX_ONLY
+      - key: SANDBOX_ONLY          # the safety lock: while true, no email can reach a real vendor
         value: "true"
       - key: SANDBOX_ALLOWED_RECIPIENTS  # keep empty with many users: each user's own inbox is always allowed
         value: ""

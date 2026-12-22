@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.costing import FxTable
@@ -59,6 +60,11 @@ class Settings(BaseSettings):
     fx_reference_currency: str = "INR"
     fx_rates: str = ""  # e.g. "USD=83.2,EUR=90.5"
     log_level: str = "INFO"
+
+    @field_validator("frontend_url")
+    @classmethod
+    def _no_trailing_slash(cls, v: str) -> str:
+        return v.strip().rstrip("/")  # we append paths such as /start to it
 
     # ---- derived DSNs -------------------------------------------------
     def _split(self):

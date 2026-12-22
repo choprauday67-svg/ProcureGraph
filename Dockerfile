@@ -22,4 +22,5 @@ RUN useradd --create-home --uid 10001 app && chown -R app /srv
 USER app
 EXPOSE 8000
 # Apply database migrations, then start. LangGraph creates its own checkpoint tables on startup.
-CMD ["sh", "-c", "alembic upgrade head && python run.py"]
+# `exec` makes Python the main process, so the host's stop signal reaches it and runs can finish cleanly.
+CMD ["sh", "-c", "alembic upgrade head && exec python run.py"]
