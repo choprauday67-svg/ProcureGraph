@@ -8,7 +8,8 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.agent.common import UNTRUSTED_SYSTEM_RULES, set_status, spec_summary, wrap_untrusted
+from app import demo
+from app.agent.common import UNTRUSTED_SYSTEM_RULES, reveals_budget, set_status, spec_summary, wrap_untrusted
 from app.agent.guardrails import WEB_TAG
 from app.agent.llm import text as llm_text
 from app.agent.state import ProcurementState
@@ -38,7 +39,7 @@ async def _intro(spec: dict, vendor: dict, sender: Optional[str]) -> str:
     system = (
         "Write a 2-3 sentence professional opening paragraph for a B2B Request for Quotation email. "
         "Mention the vendor by company name and why they were selected (from the fit reasoning). "
-        "No greeting line, no sign-off, no placeholders, no prices. Plain text only.\n\n" + UNTRUSTED_SYSTEM_RULES
+        "No greeting line, no sign-off, no placeholders, no prices, and never mention a budget or price limit. Plain text only.\n\n" + UNTRUSTED_SYSTEM_RULES
     )
     about = f"Vendor: {vendor.get('name')} ({vendor.get('domain')})\nWhy selected: {vendor.get('fit_reasoning')}"
     user = (
@@ -46,9 +47,12 @@ async def _intro(spec: dict, vendor: dict, sender: Optional[str]) -> str:
         f"Requirement:\n{spec_summary(spec)}"
     )
     try:
-        return await llm_text(system, user, temperature=0.4)
+        intro = await llm_text(system, user, temperature=0.4)
+        if reveals_budget(intro, spec):
+            raise ValueError("the intro mentioned the buyer's budget")
+        return intro
     except Exception as exc:  # fall back to a deterministic intro; never block sending on the LLM
-        log.warning("Intro generation failed, using template: %s", exc)
+        log.log(logging.DEBUG if demo.in_demo() else logging.WARNING, "Intro generation failed, using template: %s", exc)
         return (
             f"We are sourcing {spec.get('quantity')} {spec.get('unit') or 'units'} of {spec.get('item')} "
             f"and would like to invite {vendor.get('name')} to submit a quotation."
@@ -79,6 +83,16 @@ async def build_rfq_draft(rfq_id: str, spec: dict, vendor: dict, sender: Optiona
     return {"to": vendor.get("contact_email"), "subject": rfq_subject(rfq_id, spec), "body": "\n".join(lines)}
 
 
+def sandbox_envelope(subject: str, body: str, intended: str, vendor_id: str) -> tuple[str, str]:
+    """(subject, body) for an RFQ redirected to a test inbox instead of the vendor."""
+    body = (
+        f"[SANDBOX SAFE MODE] Intended recipient: {intended}\n"
+        "Reply to this email as if you were the vendor to test the pipeline.\n"
+        + "-" * 60 + "\n\n" + body
+    )
+    return f"{subject} (sandbox: {vendor_id[:8]})", body
+
+
 async def send_one(
     rfq_id: str, vendor_id: str, draft: dict, sandbox_redirect: Optional[str]
 ) -> dict:
@@ -88,12 +102,7 @@ async def send_one(
     body = draft["body"]
     subject = draft["subject"]
     if sandbox_redirect:
-        body = (
-            f"[SANDBOX SAFE MODE] Intended recipient: {intended}\n"
-            "Reply to this email as if you were the vendor to test the pipeline.\n"
-            + "-" * 60 + "\n\n" + body
-        )
-        subject = f"{subject} (sandbox: {vendor_id[:8]})"
+        subject, body = sandbox_envelope(subject, body, intended, vendor_id)
     key = f"{rfq_id}:{vendor_id}"
 
     async with session_scope() as s:

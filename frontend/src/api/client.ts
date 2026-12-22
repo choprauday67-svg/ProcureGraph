@@ -80,6 +80,8 @@ export interface NormalizedQuote {
   is_latest: boolean;
   rank: number | null;
   is_best: boolean;
+  /** False when the reply came from someone who was never sent this RFQ. */
+  sender_verified?: boolean;
   not_comparable_reason: string | null;
   base_currency: string;
   total_in_base_currency: number | null;
@@ -106,6 +108,7 @@ export interface SentThread {
   to: string;
   intended: string | null;
   subject: string;
+  body: string;
   status: "PENDING" | "SENT" | "FAILED";
   gmail_thread_id: string | null;
   sent_at: string | null;
@@ -123,6 +126,14 @@ export interface InboundMessage {
   processed: boolean;
 }
 
+export interface AuditEntry {
+  id: string;
+  actor: string;
+  event: string;
+  at: string;
+  detail: string;
+}
+
 export interface RFQDetail extends RFQSummary {
   paused_at: string | null;
   busy: boolean;
@@ -132,6 +143,7 @@ export interface RFQDetail extends RFQSummary {
   quotes: NormalizedQuote[];
   follow_ups: FollowUp[];
   inbound_messages: InboundMessage[];
+  audit: AuditEntry[];
 }
 
 export interface Alert {
@@ -148,6 +160,8 @@ export interface Alert {
 export interface GmailStatus {
   connected: boolean;
   configured: boolean;
+  /** A guest in the demo workspace: no Gmail behind it. */
+  demo?: boolean;
   email?: string;
   connected_at?: string;
   error?: string;
@@ -160,7 +174,7 @@ export interface Health {
   startup_error: string | null;
   gmail: GmailStatus;
   listener: { running: boolean; last_poll: string | null; last_error: string | null; messages_captured: number };
-  config: { gemini: boolean; gemini_model: string; tavily: boolean; google_oauth: boolean; encryption: boolean; sandbox_only?: boolean };
+  config: { gemini: boolean; gemini_model: string; tavily: boolean; google_oauth: boolean; encryption: boolean; sandbox_only?: boolean; demo?: boolean };
 }
 
 export class ApiError extends Error {
@@ -200,6 +214,9 @@ export const api = {
   gmailConnectUrl: "/api/auth/gmail/start",
   gmailDisconnect: () => post<{ connected: false }>("/api/auth/gmail/disconnect"),
   me: () => req<{ email: string; plan: string; gmail: GmailStatus }>("/api/auth/me"),
+  startDemo: () => post<{ email: string; demo: true; rfq_id: string }>("/api/auth/demo"),
+  demoReset: () => post<{ rfq_id: string }>("/api/demo/reset"),
+  simulateReply: () => post<{ rfq_id: string; from: string; caption: string; remaining: number }>("/api/demo/simulate-reply"),
   logout: () => post<{ signed_in: false }>("/api/auth/logout"),
 
   listRfqs: () => req<RFQSummary[]>("/api/rfqs"),

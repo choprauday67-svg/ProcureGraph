@@ -77,6 +77,15 @@ async def _capture(message_id: str, me: str, refs: list[OutboundRef]) -> Optiona
         if exc.resp is not None and exc.resp.status == 404:
             return None  # deleted before we got to it
         raise
+    rfq_id = await store_reply(me, msg, refs)
+    if rfq_id is not None:
+        _status["messages_captured"] += 1
+        await gmail_service.mark_processed(me, msg.id)
+    return rfq_id
+
+
+async def store_reply(me: str, msg: gmail_service.FullMessage, refs: list[OutboundRef]) -> Optional[str]:
+    """Match a message to an RFQ, store it once and announce it. Returns the RFQ id, or None if nothing was stored."""
     if msg.is_own_outbound or "DRAFT" in msg.label_ids:
         return None  # our own outbound mail (RFQs, follow-ups), tagged with a custom header
     match = match_reply(msg, refs, me)
@@ -108,7 +117,6 @@ async def _capture(message_id: str, me: str, refs: list[OutboundRef]) -> Optiona
         vendor = await s.get(Vendor, vendor_id) if vendor_id else None
         vendor_name = vendor.name if vendor else msg.from_addr
 
-    _status["messages_captured"] += 1
     payload = {"inbound_id": inbound_id, "from": msg.from_addr, "subject": msg.subject}
     if kind == "bounce":
         await alert_service.emit(f"The email to {vendor_name} could not be delivered. Check their address.",
@@ -125,7 +133,6 @@ async def _capture(message_id: str, me: str, refs: list[OutboundRef]) -> Optiona
         data={"gmail_message_id": msg.id, "from": msg.from_addr, "subject": msg.subject, "kind": kind,
               "match_method": match.method, "attachments": [a.filename for a in msg.attachments]},
     )
-    await gmail_service.mark_processed(me, msg.id)
     return rfq_id
 
 

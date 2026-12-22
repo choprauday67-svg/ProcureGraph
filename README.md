@@ -17,13 +17,16 @@ The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostg
 It is multi-user: each person signs in with their own Google account, sends from their own Gmail, and sees
 only their own requests, quotes and alerts (see [Accounts and data isolation](#accounts-and-data-isolation)).
 
+**Want to look around first?** Click **Try Live Demo (No Sign-In)** on the landing page. It needs no Google account and
+no API keys (see [Guest demo](#guest-demo)).
+
 ### What a user sees
 
 | Page | Purpose |
 |---|---|
 | `/` | Landing page: how it works, features, pricing, FAQ |
-| `/start` | Onboarding: **Continue with Google** (sign-in + Gmail access), then the first requirement |
-| `/app` | Workspace: requests, vendor approval, quote comparison, exceptions, live alerts. Requires sign-in |
+| `/start` | Onboarding: try the demo, or **Continue with Google** (sign-in + Gmail access), then the first requirement |
+| `/app` | Workspace: requests, vendor approval, quote comparison, exceptions, live alerts. Requires sign-in or the demo |
 
 ---
 
@@ -47,6 +50,7 @@ only their own requests, quotes and alerts (see [Accounts and data isolation](#a
 backend/
   app/agent/        LangGraph graph, state, runner; nodes/ = intake, discovery, outreach, parser, evaluator
   app/api/          FastAPI routes: auth (sign-in/session), rfqs, alerts; deps.py = current user + ownership
+  app/demo/         guest demo: sample data, recorded replies, workspace create/reset/cleanup
   app/services/     gmail_service, gmail_listener, search_service, alert_service
   app/db/           SQLAlchemy models and session; alembic/ = migrations
   tests/            pytest suite
@@ -133,7 +137,20 @@ All settings live in `backend/.env` (template: `.env.example`).
 | `FRONTEND_DIST` | Production only: built frontend folder served by the API (set by the Dockerfile) |
 | `SANDBOX_ONLY`, `SANDBOX_ALLOWED_RECIPIENTS` | Live-send lock and extra test inboxes (keep the list empty on a shared server) |
 | `FX_REFERENCE_CURRENCY`, `FX_RATES` | Rates for comparing currencies, e.g. `USD=83.2,EUR=90.5`. Empty: foreign-currency quotes are flagged and not ranked |
+| `DEMO_ENABLED` | Guest demo on or off (default `true`) |
 | `GMAIL_POLL_SECONDS` | How often each connected mailbox is checked for replies |
+
+### Guest demo
+
+`POST /api/auth/demo` signs a visitor in to their own sample workspace: 500 laptops for Bengaluru, five fictional
+vendors, and quotes that arrived as a PDF (revised once), an Excel sheet and a plain email that is late and over budget.
+**Simulate Vendor Reply** plays the next of five sample replies; **Reset demo** starts over.
+
+- **Real**: reply matching, PDF/Excel/table reading, landed cost, flags, versions, ranking, the approval steps and the audit trail.
+- **Pre-recorded**: the vendor emails and what Gemini would extract from them. RFQs and follow-ups are recorded as sent, but no email leaves the app.
+- **No outside calls**: the Gmail, Gemini and Tavily wrappers refuse demo users, so the demo can't send mail or spend credits.
+- **Private**: each visitor gets a separate hidden user (shown as `demo@procuregraph.local`), so visitors never see each
+  other's data or a real user's. Workspaces are deleted after 24 hours without a visit, when the next demo starts. Starts are rate limited.
 
 ## 4. Tests
 
@@ -160,7 +177,8 @@ $env:TEST_DATABASE_URL = "postgresql://postgres:test@127.0.0.1:55432/procuregrap
 ```
 
 The backend suite covers parsing (every format), sanitizing, landed-cost maths, evaluator rules, idempotent
-sending and the send lock, including that one user's run can never email another user's inbox.
+sending, the guest demo (isolation, no outside calls, every simulated reply) and the send lock, including that one
+user's run can never email another user's inbox.
 
 ## 5. Deploy (one service on Render)
 
@@ -218,6 +236,7 @@ includes a third-party security assessment (CASA). Until then the app works for 
 
 - Vendor emails and attachments are untrusted. They are sanitized, wrapped in `<untrusted_vendor_content>` tags, sent to an LLM with no tools bound, and graph routing is decided by code over typed fields only.
 - The LLM only copies facts out of a reply. Totals, currency conversion, budget and date checks, and ranking are plain Python in `app/services/costing.py`. Extracted numbers that don't appear in the reply, and text aimed at an AI system, send the quote to human review.
+- Your target budget is never sent to vendors: it is left out of RFQ emails, follow-ups and the prompts that draft them, and is used only inside the app to flag over-budget quotes.
 - Gmail access/refresh tokens are Fernet-encrypted at rest.
 - `UNIQUE(rfq_id, vendor_id)` on `sent_threads` is claimed *before* `messages.send`, so retries never double-send.
 - Every inbound message, detected format, extracted quote JSON and human approval is written to the audit tables.
@@ -240,7 +259,9 @@ includes a third-party security assessment (CASA). Until then the app works for 
 
 - **Google verification.** Restricted Gmail scopes mean only listed test users (max 100) can sign in until
   Google verifies the app, and test users' access expires after 7 days.
-- **Single instance.** OAuth sign-in state and SSE alert fan-out live in memory. Scaling to
+- **Database distance.** Each step makes many small queries, so host the app in the same region as Postgres
+  (`region` in `render.yaml`; it can't be changed after the service is created).
+- **Single instance.** OAuth sign-in state, SSE alert fan-out and the demo rate limits live in memory. Scaling to
   several instances would need them moved to Postgres or Redis.
 - **Plans are display only.** The Free and Pro plans on the landing page (`frontend/src/config/pricing.ts`)
   aren't enforced and there is no billing yet.

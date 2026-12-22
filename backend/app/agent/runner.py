@@ -8,6 +8,7 @@ from typing import Any, Optional
 from langgraph.types import Command
 from sqlalchemy import select
 
+from app import demo
 from app.agent.common import set_status
 from app.agent.graph import compile_graph, unprocessed_inbound_ids
 from app.agent.late_replies import ingest_outside_graph
@@ -33,6 +34,12 @@ def config_for(rfq_id: str) -> dict:
     return {"configurable": {"thread_id": rfq_id}, "recursion_limit": 100}
 
 
+async def _mark_demo(rfq_id: str) -> None:
+    """Runs can start outside a request (startup recovery), so the demo guard is set from the RFQ's owner."""
+    async with session_scope() as s:
+        demo.enter((await s.execute(select(RFQ.user_id).where(RFQ.id == rfq_id))).scalar_one_or_none())
+
+
 async def _drive(rfq_id: str, payload: Any, expect: Optional[str] = None) -> None:
     """Run the graph. With `expect`, do nothing unless it is still paused at that node.
 
@@ -40,6 +47,7 @@ async def _drive(rfq_id: str, payload: Any, expect: Optional[str] = None) -> Non
     resume value into whichever checkpoint the thread has reached since.
     """
     try:
+        await _mark_demo(rfq_id)
         async with exclusive(rfq_id):
             if expect is not None and (at := await paused_at(rfq_id)) != expect:
                 log.info("Skipped a stale resume of %s: expected %s, now at %s", rfq_id, expect, at)
@@ -102,8 +110,10 @@ def is_busy(rfq_id: str) -> bool:
 REPLY_NODES = {"polymorphic_quote_parser", "evaluate_quotes", "send_followups", "finalize"}
 
 
-async def _process_replies(rfq_id: str) -> None:
+async def run_replies(rfq_id: str) -> None:
+    """Handle every unprocessed reply of this RFQ, wherever its graph is paused."""
     try:
+        await _mark_demo(rfq_id)
         async with exclusive(rfq_id, wait_seconds=0):
             ids = await unprocessed_inbound_ids(rfq_id)
             async with session_scope() as s:
@@ -127,14 +137,16 @@ async def _process_replies(rfq_id: str) -> None:
 
 def process_replies(rfq_id: str) -> Optional[asyncio.Task]:
     """Called by the Gmail listener for every RFQ that has unprocessed replies."""
-    return None if is_busy(rfq_id) else _spawn(_process_replies(rfq_id))
+    return None if is_busy(rfq_id) else _spawn(run_replies(rfq_id))
 
 
 async def recover_interrupted_runs() -> int:
     """At startup: continue runs that a crash or restart stopped while handling replies."""
     async with session_scope() as s:
         rows = await s.execute(
-            select(RFQ.id, RFQ.status).where(RFQ.status.in_(("SENDING", "AWAITING_QUOTES", "EXCEPTION_REVIEW")))
+            select(RFQ.id, RFQ.status).where(
+                RFQ.status.in_(("SENDING", "AWAITING_QUOTES", "EXCEPTION_REVIEW")),
+                RFQ.user_id.not_like(demo.DEMO_LIKE))  # a visitor can reset instead; don't slow startup for them
         )
         candidates = rows.all()
     resumed = 0

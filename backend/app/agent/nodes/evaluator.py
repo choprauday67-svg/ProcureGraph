@@ -16,6 +16,7 @@ from sqlalchemy import select
 from app.agent.common import set_status, spec_summary
 from app.agent.llm import text as llm_text
 from app.agent.state import ProcurementState
+from app import demo
 from app.config import get_settings
 from app.db.models import RFQ, FollowUp, InboundMessage, Quote, SentThread, Vendor
 from app.db.session import session_scope
@@ -130,9 +131,8 @@ async def draft_followup(spec: dict, q: dict, reasons: list[str], rfq_id: str) -
         "section written by the buyer is added after your text. Plain text, include a greeting, and end with "
         "exactly the line ANSWERS_GO_HERE followed by a sign-off as 'Procurement Team'. Do not invent facts."
     )
-    shareable = {k: v for k, v in spec.items() if k != "target_budget_per_unit"}  # the model can't leak what it never sees
     user = (
-        f"Supplier: {q.get('vendor_name')}\nRequirement:\n{spec_summary(shareable)}\n\n"
+        f"Supplier: {q.get('vendor_name')}\nRequirement:\n{spec_summary(spec)}\n\n"
         f"Issues to address:\n- " + "\n- ".join(reasons)
         + (f"\n\nFields to request: {', '.join(missing)}" if missing else "")
     )
@@ -145,7 +145,7 @@ async def draft_followup(spec: dict, q: dict, reasons: list[str], rfq_id: str) -
         else:
             body = body.replace("ANSWERS_GO_HERE\n", "").replace("ANSWERS_GO_HERE", "")
     except Exception as exc:
-        log.warning("Follow-up drafting failed, using template: %s", exc)
+        log.log(logging.DEBUG if demo.in_demo() else logging.WARNING, "Follow-up drafting failed, using template: %s", exc)
         body = (
             f"Dear {q.get('vendor_name')} team,\n\nThank you for your response to our RFQ {rfq_id}. "
             "Before we can evaluate it, could you please address the following:\n\n- "
@@ -370,7 +370,7 @@ async def send_followups(state: ProcurementState) -> dict:
                 fu = await s.get(FollowUp, fu_id)
                 fu.status, fu.sent_at, fu.gmail_message_id = "SENT", datetime.now(timezone.utc), res.gmail_message_id
                 fu.rfc822_message_id = res.rfc822_message_id
-            await alert_service.emit(f"Follow-up sent to {vendor_name}", rfq_id=rfq_id, level="info", kind="followup_sent")
+            await alert_service.emit(f"Follow-up sent to {vendor_name}" + (" (simulated)" if demo.in_demo() else ""), rfq_id=rfq_id, level="info", kind="followup_sent")
         except Exception as exc:
             async with session_scope() as s:
                 fu = await s.get(FollowUp, fu_id)

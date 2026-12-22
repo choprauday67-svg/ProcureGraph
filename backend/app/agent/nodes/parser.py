@@ -21,12 +21,14 @@ import pandas as pd
 from bs4 import BeautifulSoup
 from sqlalchemy import func, select
 
+from app import demo
 from app.agent.common import set_status, spec_summary
 from app.agent.guardrails import UNTRUSTED_SYSTEM_RULES, looks_like_injection, ungrounded_numbers, wrap_untrusted
 from app.agent.llm import structured
 from app.agent.state import NormalizedQuote, ProcurementState, QuoteExtraction
 from app.db.models import RFQ, Attachment, InboundMessage, Quote, Vendor
 from app.db.session import session_scope
+from app.demo.scenarios import recorded_extraction
 from app.services import alert_service
 from app.services.costing import TAX_FLAG, compute_landed_cost, lead_time_in_days, normalize_currency, normalize_incoterm
 from app.services.reply_matching import sender_domain
@@ -654,7 +656,7 @@ async def parse_inbound(inbound_id: str, spec: dict) -> Optional[dict]:
         rfq = await s.get(RFQ, msg.rfq_id)
         sandbox = bool(rfq and rfq.sandbox_redirect_email)
         body_text, body_html, rfq_id = msg.body_text or "", msg.body_html or "", msg.rfq_id
-        from_addr = msg.from_addr
+        from_addr, gmail_id = msg.from_addr, msg.gmail_message_id
         vendor_id = vendor.id if vendor else vendor_key(None, from_addr)
         vendor_name = vendor.name if vendor else from_addr
         known_domains = {vendor.domain, sender_domain(vendor.contact_email or "")} if vendor else set()
@@ -675,7 +677,11 @@ async def parse_inbound(inbound_id: str, spec: dict) -> Optional[dict]:
     ext: Optional[QuoteExtraction] = None
     error: Optional[Exception] = None
     try:
-        ext = require_evidence_for_zero(await structured(QuoteExtraction, SYSTEM, user))
+        if demo.in_demo():
+            raw = recorded_extraction(gmail_id, rfq_id)
+        else:
+            raw = await structured(QuoteExtraction, SYSTEM, user)
+        ext = require_evidence_for_zero(raw)
     except Exception as exc:
         log.exception("Quote extraction failed for %s", inbound_id)
         error = exc

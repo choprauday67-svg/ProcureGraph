@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { api } from "@/api/client";
+import { TryDemoButton } from "@/components/TryDemoButton";
 import ProcureHero, { BrandLink, FlipLabel, NAV_LINKS } from "@/components/ui/procure-hero";
 import { PLANS } from "@/config/pricing";
 import { navigate } from "@/lib/router";
@@ -273,7 +274,7 @@ function Faq() {
   );
 }
 
-function Closing({ onStart, signedIn }: { onStart: () => void; signedIn: boolean }) {
+function Closing({ onStart, signedIn, demo }: { onStart: () => void; signedIn: boolean; demo: boolean }) {
   return (
     <section className="border-t border-pg-line/70 py-20 lg:py-24">
       <div className="pg-frame mx-auto max-w-360">
@@ -283,18 +284,21 @@ function Closing({ onStart, signedIn }: { onStart: () => void; signedIn: boolean
             Your next bulk order, sourced <span className="text-pg-accent">by tonight.</span>
           </h2>
           <p className="relative mx-auto mt-5 max-w-xl text-[17px] leading-[1.6] text-white/70">
-            Sign in with Google, describe what you need, and watch the quotes line up.
+            {demo ? "Look around the demo first, or sign in with Google and describe what you need." : "Sign in with Google, describe what you need, and watch the quotes line up."}
           </p>
-          <button
-            type="button"
-            onClick={onStart}
-            className="pg-flip relative mt-9 inline-flex h-14 cursor-pointer items-center rounded-full bg-pg-accent px-8 text-[16px] font-medium text-white"
-          >
-            <FlipLabel className="gap-2.5">
-              {signedIn ? "Open the app" : "Start free"}
-              <ArrowRight className="size-4" strokeWidth={1.8} aria-hidden />
-            </FlipLabel>
-          </button>
+          <div className="relative mt-9 flex flex-wrap items-center justify-center gap-3">
+            {demo && <TryDemoButton errorClassName="order-last text-white" />}
+            <button
+              type="button"
+              onClick={onStart}
+              className={cn("pg-flip inline-flex h-14 cursor-pointer items-center rounded-full px-8 text-[16px] font-medium", demo ? "bg-white text-pg-ink" : "bg-pg-accent text-white")}
+            >
+              <FlipLabel className="gap-2.5">
+                {signedIn ? "Open the app" : demo ? "Sign in with Google" : "Start free"}
+                <ArrowRight className="size-4" strokeWidth={1.8} aria-hidden />
+              </FlipLabel>
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -319,18 +323,23 @@ function Footer() {
 
 export default function Landing() {
   const [signedIn, setSignedIn] = useState(false);
+  const [demoOn, setDemoOn] = useState(true);
   useEffect(() => {
-    api.gmailStatus().then((s) => setSignedIn(!!s.connected)).catch(() => {});
+    api.health().then((h) => {
+      setSignedIn(!!h.gmail?.connected);
+      setDemoOn(h.config.demo !== false);
+    }).catch(() => {});
   }, []);
+  const demo = demoOn && !signedIn;
   const onStart = () => navigate(signedIn ? "/app" : "/start");
 
   return (
-    <ProcureHero onStart={onStart} signedIn={signedIn}>
+    <ProcureHero onStart={onStart} signedIn={signedIn} demo={demo ? <TryDemoButton /> : undefined}>
       <HowItWorks />
       <Features />
       <Pricing onStart={onStart} />
       <Faq />
-      <Closing onStart={onStart} signedIn={signedIn} />
+      <Closing onStart={onStart} signedIn={signedIn} demo={demo} />
       <Footer />
     </ProcureHero>
   );

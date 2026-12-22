@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     frontend_dist: str = ""  # path to the built frontend (frontend/dist); set in production only
     gmail_poll_seconds: int = 30
 
+    # "Try live demo": a private sample workspace without sign-in. It never calls Gmail, Gemini or Tavily.
+    demo_enabled: bool = True
+
     # Exchange rates used to compare quotes in different currencies: 1 unit = N of the reference currency.
     # Empty means foreign-currency quotes are flagged and left out of the ranking, never compared raw.
     fx_reference_currency: str = "INR"

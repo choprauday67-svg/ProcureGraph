@@ -16,6 +16,7 @@ import httpx
 import tldextract
 from tavily import AsyncTavilyClient
 
+from app import demo
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -132,6 +133,7 @@ class SearchNotConfigured(RuntimeError):
 
 
 async def search_candidates(spec: dict, exclude_domains: set[str] | None = None) -> list[Candidate]:
+    demo.forbid("Web search")
     settings = get_settings()
     if not settings.tavily_api_key:
         raise SearchNotConfigured("TAVILY_API_KEY is not configured")

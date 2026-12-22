@@ -23,6 +23,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from sqlalchemy import select
 
+from app import demo
 from app.config import GMAIL_SCOPES, decrypt, encrypt, get_settings
 from app.db.models import OAuthToken
 from app.db.session import session_scope
@@ -134,6 +135,8 @@ async def connection_status(user: Optional[str]) -> dict[str, Any]:
     configured = get_settings().gmail_configured
     if not user:
         return {"connected": False, "configured": configured}
+    if demo.is_demo(user):
+        return {"connected": False, "configured": configured, "email": demo.DEMO_EMAIL, "demo": True}
     async with session_scope() as s:
         row = await s.get(OAuthToken, user)
     if row is None:
@@ -186,6 +189,8 @@ async def rfq_owner(rfq_id: str) -> str:
 
 
 async def _load_credentials(user: str) -> Credentials:
+    if demo.is_demo(user):
+        raise demo.DemoModeBlocked("Gmail is off in the demo workspace")
     s_ = get_settings()
     async with session_scope() as s:
         row = await s.get(OAuthToken, user)
@@ -248,6 +253,9 @@ async def send_message(
 ) -> SentResult:
     """Send from the owner's own Gmail. `owner` is the RFQ's user, never a shared account."""
     sender = owner
+    if demo.is_demo(sender):  # recorded as sent, but nothing leaves the app
+        fake = secrets.token_hex(8)
+        return SentResult(f"demo-sent-{fake}", thread_id or f"demo-thread-{fake}", f"<{fake}@demo.procuregraph.local>")
     await _load_credentials(sender)
     # Hard safety lock, enforced at the only place mail leaves the app.
     if not sandbox_allowed(to, sender):

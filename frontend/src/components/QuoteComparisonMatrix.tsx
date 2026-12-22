@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import { ChevronDown, FileSpreadsheet, FileText, FileJson, Mail, Table2, Layers, Trophy } from "lucide-react";
-import type { RFQDetail, SourceFormat } from "../api/client";
+import type { NormalizedQuote, RFQDetail, SourceFormat } from "../api/client";
 import { FIELD_LABEL, FORMAT_LABEL, QUOTE_STATUS_LABEL, cx, money, timeAgo } from "../lib/format";
 import { Badge, Empty, Panel } from "@/components/ui/primitives";
 
@@ -29,6 +29,9 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
         .sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || Number(a.quote_status === "declined") - Number(b.quote_status === "declined")),
     [rfq.quotes],
   );
+  /** Every version from the same sender, oldest first. */
+  const history = (q: NormalizedQuote) =>
+    rfq.quotes.filter((x) => x.vendor_id === q.vendor_id && x.vendor_name === q.vendor_name).sort((a, b) => a.version - b.version);
   const best = rows.find((r) => r.is_best);
   const awaiting = rfq.sent_threads.filter((t) => t.status === "SENT" && !rows.some((r) => r.vendor_id === t.vendor_id));
   const vendorName = (id: string) => rfq.vendors.find((v) => v.vendor_id === id)?.name ?? "Vendor";
@@ -38,7 +41,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
       title={
         <span className="flex flex-wrap items-center gap-2">
           Quotes
-          <span className="num text-sm font-normal text-ink-muted">{rows.length} of {rfq.sent_threads.filter((t) => t.status === "SENT").length} replied</span>
+          <span className="num text-sm font-normal text-ink-muted">{rows.filter((q) => q.sender_verified !== false).length} of {rfq.sent_threads.filter((t) => t.status === "SENT").length} replied</span>
         </span>
       }
       actions={
@@ -78,6 +81,9 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                 const late = deadline != null && q.lead_time_days != null && q.lead_time_days > deadline;
                 const Icon = FORMAT_ICON[q.source_format];
                 const expanded = open === q.quote_id;
+                const versions = history(q);
+                const before = versions[versions.length - 2];
+                const repriced = q.version > 1 && before?.unit_price != null && q.unit_price != null && before.currency === q.currency && before.unit_price !== q.unit_price;
                 return (
                   <Fragment key={q.quote_id}>
                     <motion.tr
@@ -90,6 +96,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                         <div className="font-medium leading-snug">{q.vendor_name}</div>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
                           {isBest && <Badge tone="emerald">Best landed cost</Badge>}
+                          {q.sender_verified === false && <Badge tone="accent">Unknown sender</Badge>}
                           {q.version > 1 && <Badge tone="work">Revised, v{q.version}</Badge>}
                           {timeAgo(q.created_at)}
                         </div>
@@ -101,6 +108,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                       </td>
                       <td className={cx("num whitespace-nowrap px-2 py-3 text-right", overBudget && "text-accent-ink")}>
                         {money(q.unit_price, q.currency)}
+                        {repriced && <div className="text-[11px] text-ink-faint">was <s>{money(before.unit_price, before.currency)}</s></div>}
                         {overBudget && budget && <div className="text-[11px]">+{(((q.unit_price! - budget) / budget) * 100).toFixed(1)}% vs budget</div>}
                       </td>
                       <td className="num whitespace-nowrap px-2 py-3 text-right">{q.tax_rate_percent == null ? "Not specified" : q.tax_status === "included" ? "Included" : `${q.tax_rate_percent}%`}</td>
@@ -114,7 +122,10 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                           <div className="text-[11px] font-normal text-accent-ink" title={q.not_comparable_reason}>Not ranked</div>
                         )}
                       </td>
-                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right", late && "text-accent-ink")}>{q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}</td>
+                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right", late && "text-accent-ink")}>
+                        {q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}
+                        {late && <div className="text-[11px]">{q.lead_time_days! - deadline!} d late</div>}
+                      </td>
                       <td className="max-w-[160px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.warranty_terms ?? ""}>{q.warranty_terms ?? "—"}</td>
                       <td className="max-w-[140px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.payment_terms ?? ""}>{q.payment_terms ?? "—"}</td>
                       <td className="px-2 py-3">
@@ -135,6 +146,21 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                     {expanded && (
                       <tr className="border-b border-line/60 bg-canvas/50">
                         <td colSpan={11} className="px-4 py-3 text-[13px]">
+                          {versions.length > 1 && (
+                            <div className="mb-4">
+                              <p className="mb-1 text-ink-faint">Price history</p>
+                              <ol className="space-y-0.5">
+                                {versions.map((v) => (
+                                  <li key={v.quote_id} className={cx("flex flex-wrap gap-x-4", !v.is_latest && "text-ink-muted")}>
+                                    <span className="num w-6">v{v.version}</span>
+                                    <span className="num">{money(v.unit_price, v.currency)} per unit</span>
+                                    <span className="num">{v.total_landed_cost != null ? `${money(v.total_landed_cost, v.currency)} landed` : "no landed total"}</span>
+                                    <span className="text-ink-faint">{FORMAT_LABEL[v.source_format]}, {timeAgo(v.created_at)}{v.is_latest ? ", current" : ""}</span>
+                                  </li>
+                                ))}
+                              </ol>
+                            </div>
+                          )}
                           <div className="grid gap-4 md:grid-cols-3">
                             <div>
                               <p className="mb-1 text-ink-faint">Specs</p>

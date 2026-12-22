@@ -4,15 +4,18 @@ import { AnimatePresence, motion } from "motion/react";
 import { AlertTriangle, Loader2, Menu, PanelRightOpen, Plus, Trash2, X } from "lucide-react";
 import { api, type GmailStatus, type Health, type RFQDetail, type RFQSummary } from "../api/client";
 import { AlertFeed } from "../components/AlertFeed";
+import { DemoBanner, SimulateReply } from "../components/DemoControls";
 import { ExceptionReviewPanel } from "../components/ExceptionReviewPanel";
 import { GmailConnectButton } from "../components/GmailConnectButton";
 import { PipelineStepper } from "../components/PipelineStepper";
 import { QuoteComparisonMatrix } from "../components/QuoteComparisonMatrix";
+import { RequestRecord } from "../components/RequestRecord";
 import { RFQIntakeForm } from "../components/RFQIntakeForm";
 import { VendorApprovalPanel } from "../components/VendorApprovalPanel";
 import { Badge, Button, Dot, Panel } from "@/components/ui/primitives";
+import { GoogleG } from "@/components/ui/google-g";
 import { useAlertStream } from "../hooks/useLive";
-import { STATUS_LABEL, cx, money, statusTone, timeAgo } from "../lib/format";
+import { STATUS_LABEL, cx, money, statusTone } from "../lib/format";
 
 const ACTIVE = new Set(["INTAKE", "DISCOVERING", "SENDING", "AWAITING_QUOTES", "AWAITING_VENDOR_APPROVAL", "EXCEPTION_REVIEW"]);
 
@@ -64,7 +67,9 @@ function SpecStrip({ rfq }: { rfq: RFQDetail }) {
   );
 }
 
-function Workspace({ rfq, refresh, sandboxLocked }: { rfq: RFQDetail; refresh: () => void; sandboxLocked: boolean }) {
+function Workspace({ rfq, refresh, sandboxLocked, demo }: { rfq: RFQDetail; refresh: () => void; sandboxLocked: boolean; demo: boolean }) {
+  // New drafts can replace the old ones without the panel closing in between, so its form state is tied to them.
+  const draftIds = rfq.follow_ups.filter((f) => f.status === "DRAFT").map((f) => f.followup_id).join();
   const working = rfq.busy && ["INTAKE", "DISCOVERING", "SENDING"].includes(rfq.status);
   return (
     <div className="space-y-4">
@@ -91,30 +96,11 @@ function Workspace({ rfq, refresh, sandboxLocked }: { rfq: RFQDetail; refresh: (
           {rfq.status === "SENDING" && "Drafting and sending RFQs from your Gmail…"}
         </div>
       )}
+      {demo && <SimulateReply onDone={refresh} />}
       {rfq.paused_at === "draft_and_send_rfqs" && <VendorApprovalPanel rfq={rfq} onChanged={refresh} sandboxLocked={sandboxLocked} />}
-      {rfq.status === "EXCEPTION_REVIEW" && rfq.paused_at === "exception_review" && <ExceptionReviewPanel rfq={rfq} onChanged={refresh} />}
+      {rfq.status === "EXCEPTION_REVIEW" && rfq.paused_at === "exception_review" && <ExceptionReviewPanel key={draftIds} rfq={rfq} onChanged={refresh} />}
       {rfq.sent_threads.length > 0 && <QuoteComparisonMatrix rfq={rfq} />}
-      {rfq.sent_threads.length > 0 && (
-        <details className="pg-card overflow-hidden">
-          <summary className="cursor-pointer px-4 py-3 text-sm text-ink-muted">Sent RFQs and replies ({rfq.sent_threads.length} sent, {rfq.inbound_messages.length} received)</summary>
-          <div className="divide-y divide-line border-t border-line text-[13px]">
-            {rfq.sent_threads.map((t) => (
-              <div key={t.vendor_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
-                <span>{rfq.vendors.find((v) => v.vendor_id === t.vendor_id)?.name}</span>
-                <span className="text-ink-muted">{t.intended && t.intended !== t.to ? `${t.intended}, redirected to ${t.to}` : t.to}</span>
-                <Badge tone={t.status === "SENT" ? "emerald" : t.status === "FAILED" ? "rose" : "muted"}>{t.status.toLowerCase()}</Badge>
-              </div>
-            ))}
-            {rfq.inbound_messages.map((m) => (
-              <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
-                <span className="truncate">Reply from {m.from}</span>
-                <span className="text-ink-muted">{m.attachments.map((a) => a.filename).join(", ") || "no attachments"}</span>
-                <span className="text-ink-faint">{timeAgo(m.received_at)}</span>
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
+      {rfq.sent_threads.length > 0 && <RequestRecord rfq={rfq} />}
     </div>
   );
 }
@@ -141,7 +127,7 @@ export default function Dashboard() {
       .health()
       .then((h) => {
         // Signing in is connecting Gmail; without it there's nothing to send from.
-        if (h.config.google_oauth && !h.gmail?.connected) return navigate("/start", { replace: true });
+        if (h.config.google_oauth && !h.gmail?.connected && !h.gmail?.demo) return navigate("/start", { replace: true });
         setHealth(h);
         setGmail(h.gmail);
         setApiDown(false);
@@ -180,6 +166,14 @@ export default function Dashboard() {
     return () => window.clearInterval(t);
   }, [detail, loadDetail]);
 
+  const demo = !!gmail?.demo;
+  // A guest has one request, so open it for them the first time instead of an empty page.
+  const opened = useRef(selected != null);
+  useEffect(() => {
+    if (!demo || opened.current || !rfqs[0]) return;
+    opened.current = true;
+    setSelected(rfqs[0].id);
+  }, [demo, rfqs]);
   const needsYou = useMemo(() => rfqs.filter((r) => statusTone(r.status) === "accent").length, [rfqs]);
 
   const select = (id: string | null) => {
@@ -242,7 +236,7 @@ export default function Dashboard() {
           Can't reach the API at port 8000. Start it with <code className="num">python run.py</code> in <code className="num">backend</code>.
         </div>
       )}
-      <SetupNotice health={health} />
+      {demo ? <DemoBanner /> : <SetupNotice health={health} />}
       <div className="grid min-h-0 flex-1 lg:grid-cols-[264px_minmax(0,1fr)] xl:grid-cols-[264px_minmax(0,1fr)_320px]">
         <div className="hidden min-h-0 border-r border-line lg:block">{sidebar}</div>
 
@@ -274,12 +268,24 @@ export default function Dashboard() {
                 <p className="mt-4 max-w-xl text-[16px] leading-[1.6] text-ink-muted">
                   We'll find suppliers, draft the RFQs for your approval and line up every quote by landed cost.
                 </p>
-                <RFQIntakeForm
-                  className="mt-8"
-                  gmailEmail={gmail?.email}
-                  sandboxLocked={health?.config.sandbox_only !== false}
-                  onCreated={(r) => { setRfqs((x) => [r, ...x]); select(r.id); }}
-                />
+                {demo ? (
+                  <div className="pg-card mt-8 space-y-4 p-6">
+                    <p className="text-[15px] text-ink-muted">
+                      New requests search the web and send email, so they need your own Google account. The sample request shows every step after that.
+                    </p>
+                    <div className="flex flex-wrap gap-3">
+                      <Button variant="secondary" onClick={() => navigate("/start")}><GoogleG className="size-4" /> Sign in with Google</Button>
+                      {rfqs[0] && <Button variant="ghost" onClick={() => select(rfqs[0].id)}>Back to the sample request</Button>}
+                    </div>
+                  </div>
+                ) : (
+                  <RFQIntakeForm
+                    className="mt-8"
+                    gmailEmail={gmail?.email}
+                    sandboxLocked={health?.config.sandbox_only !== false}
+                    onCreated={(r) => { setRfqs((x) => [r, ...x]); select(r.id); }}
+                  />
+                )}
               </div>
             </div>
           ) : !detail ? (
@@ -301,7 +307,7 @@ export default function Dashboard() {
                       Close request
                     </Button>
                   )}
-                  <Button
+                  {!demo && <Button
                     size="sm"
                     variant="danger"
                     aria-label="Delete request"
@@ -313,14 +319,14 @@ export default function Dashboard() {
                     }}
                   >
                     <Trash2 className="size-4" aria-hidden />
-                  </Button>
+                  </Button>}
                 </div>
               </header>
               <div className="pg-card px-4 py-5">
                 <PipelineStepper status={detail.status} pausedAt={detail.paused_at} busy={detail.busy} />
               </div>
               <SpecStrip rfq={detail} />
-              <Workspace rfq={detail} sandboxLocked={health?.config.sandbox_only !== false} refresh={() => { loadDetail(); loadList(); }} />
+              <Workspace rfq={detail} demo={demo} sandboxLocked={health?.config.sandbox_only !== false} refresh={() => { loadDetail(); loadList(); }} />
             </motion.div>
           )}
         </main>

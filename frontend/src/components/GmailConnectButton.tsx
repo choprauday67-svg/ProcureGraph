@@ -9,18 +9,18 @@ import { cn } from "@/lib/utils";
 export function GmailConnectButton({ status, onChange }: { status: GmailStatus | null; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
 
-  if (status?.connected) {
+  if (status?.connected || status?.demo) {
     return (
       <div className="rounded-2xl border border-line bg-white px-3 py-2">
         <div className="flex items-center gap-2">
           <Dot tone="emerald" />
           <div className="min-w-0 flex-1">
-            <p className="text-[11px] text-ink-faint">Signed in as</p>
+            <p className="text-[11px] text-ink-faint">{status.demo ? "Demo guest" : "Signed in as"}</p>
             <p className="truncate text-[13px]" title={status.email}>{status.email}</p>
           </div>
           <button
-            aria-label="Sign out"
-            title="Sign out"
+            aria-label={status.demo ? "Leave demo" : "Sign out"}
+            title={status.demo ? "Leave demo" : "Sign out"}
             disabled={busy}
             onClick={async () => {
               setBusy(true);
@@ -32,7 +32,7 @@ export function GmailConnectButton({ status, onChange }: { status: GmailStatus |
             <LogOut className="size-4" />
           </button>
         </div>
-        <button
+        {!status.demo && <button
           disabled={busy}
           onClick={async () => {
             if (!confirm("Disconnect Gmail? ProcureGraph will stop sending RFQs and reading replies for your account, and you'll be signed out. Your requests are kept.")) return;
@@ -44,7 +44,7 @@ export function GmailConnectButton({ status, onChange }: { status: GmailStatus |
           className="mt-1 cursor-pointer pl-4 text-[11.5px] text-ink-faint underline-offset-2 hover:text-rose hover:underline"
         >
           Disconnect Gmail
-        </button>
+        </button>}
       </div>
     );
   }

@@ -47,6 +47,7 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { GoogleG } from "@/components/ui/google-g";
 import { cn } from "@/lib/utils";
 
 // ───── Geometry: shared isometric projection ─────
@@ -1137,7 +1138,7 @@ export const FlipLabel = ({ children, className }: { children: ReactNode; classN
 
 const rise = (delay: number) => ({ style: { animationDelay: `${delay}s` } });
 
-const HeroCopy = ({ onStart, startLabel }: { onStart: () => void; startLabel: string }) => (
+const HeroCopy = ({ onStart, startLabel, demo }: { onStart: () => void; startLabel: string; demo?: ReactNode }) => (
   <div className="flex flex-col justify-center">
     <p {...rise(0.1)} className="pg-rise flex items-center gap-3 text-[12px] font-medium uppercase tracking-[0.22em] text-pg-grey">
       <span aria-hidden className="pg-dot size-2 rounded-full bg-pg-accent" />
@@ -1155,17 +1156,27 @@ const HeroCopy = ({ onStart, startLabel }: { onStart: () => void; startLabel: st
       {COPY.body}
     </p>
     <div {...rise(0.4)} className="pg-rise mt-9 flex flex-wrap items-center gap-3">
+      {demo}
       <button
         type="button"
         onClick={onStart}
-        className="pg-flip inline-flex h-13 cursor-pointer items-center rounded-full bg-pg-accent px-7 text-[16px] font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pg-ink sm:h-14"
+        className={cn(
+          "pg-flip inline-flex h-13 cursor-pointer items-center rounded-full px-7 text-[16px] font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pg-ink sm:h-14",
+          demo ? "border border-pg-line bg-white text-pg-ink" : "bg-pg-accent text-white",
+        )}
       >
-        <FlipLabel className="gap-2.5">
-          {startLabel}
-          <ArrowRight className="size-4" strokeWidth={1.8} aria-hidden />
-        </FlipLabel>
+        {demo ? (
+          <FlipLabel className="gap-3">
+            <GoogleG /> Sign in with Google
+          </FlipLabel>
+        ) : (
+          <FlipLabel className="gap-2.5">
+            {startLabel}
+            <ArrowRight className="size-4" strokeWidth={1.8} aria-hidden />
+          </FlipLabel>
+        )}
       </button>
-      <a
+      {!demo && <a
         href="#how-it-works"
         className="pg-flip inline-flex h-13 items-center rounded-full border border-pg-line bg-white/50 px-6 text-[16px] text-pg-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pg-accent sm:h-14"
       >
@@ -1175,7 +1186,7 @@ const HeroCopy = ({ onStart, startLabel }: { onStart: () => void; startLabel: st
           </span>
           {COPY.secondaryCta}
         </FlipLabel>
-      </a>
+      </a>}
     </div>
     <dl {...rise(0.58)} className="pg-rise mt-12 grid grid-cols-3 sm:flex sm:items-stretch lg:mt-20">
       {METRICS.map(({ value, label, icon: Icon }, i) => (
@@ -1277,6 +1288,8 @@ export type HeroActions = {
   onStart: () => void;
   /** True once a Gmail account is connected. */
   signedIn: boolean;
+  /** Optional "try the demo" button, shown first when present. */
+  demo?: ReactNode;
 };
 
 export const BrandLink = ({ className }: { className?: string }) => (
@@ -1399,14 +1412,14 @@ const motionVars = { "--pg-float": MOTION.floatDistance, "--pg-float-seconds": `
  * Nav + hero. Anything passed as children renders below the hero inside the same root, so the
  * sticky nav stays pinned across the whole landing page.
  */
-export default function ProcureHero({ onStart, signedIn, children }: HeroActions & { children?: ReactNode }) {
+export default function ProcureHero({ onStart, signedIn, demo, children }: HeroActions & { children?: ReactNode }) {
   return (
     <div style={motionVars} className="pg-root pg-bg w-full font-sans text-pg-ink antialiased">
       <Navbar onStart={onStart} signedIn={signedIn} />
       <section id="top" aria-labelledby="pg-title" className="pg-hero relative isolate overflow-x-clip">
         <HeroFloor />
         <div className="pg-frame mx-auto grid max-w-360 items-center gap-6 pb-12 pt-6 lg:min-h-[inherit] lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] lg:gap-12 lg:py-10 xl:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)] xl:gap-20">
-          <HeroCopy onStart={onStart} startLabel={signedIn ? "Open the app" : COPY.primaryCta} />
+          <HeroCopy onStart={onStart} startLabel={signedIn ? "Open the app" : COPY.primaryCta} demo={demo} />
           <CoreVisual />
         </div>
       </section>
