@@ -61,10 +61,16 @@ class Settings(BaseSettings):
     fx_rates: str = ""  # e.g. "USD=83.2,EUR=90.5"
     log_level: str = "INFO"
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def _trim(cls, v):
+        """Values pasted into a hosting dashboard often pick up a line break, which breaks URLs and keys."""
+        return v.strip() if isinstance(v, str) else v
+
     @field_validator("frontend_url")
     @classmethod
     def _no_trailing_slash(cls, v: str) -> str:
-        return v.strip().rstrip("/")  # we append paths such as /start to it
+        return v.rstrip("/")  # we append paths such as /start to it
 
     # ---- derived DSNs -------------------------------------------------
     def _split(self):
