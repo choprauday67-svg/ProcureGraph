@@ -5,7 +5,7 @@ services:
     name: procuregraph
     runtime: docker
     region: singapore  # keep this next to the database (ours is Neon ap-southeast-1): every page makes many round trips
-    plan: starter  # needs an always-on instance: the Gmail listener polls in the background
+    plan: free  # sleeps when nobody visits, so Gmail replies are only picked up while it is awake; `starter` stays on
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:

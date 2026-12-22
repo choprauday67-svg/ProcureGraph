@@ -183,8 +183,9 @@ user's run can never email another user's inbox.
 ## 5. Deploy (one service on Render)
 
 The API serves the built frontend from the same origin, so the whole app is one Docker service
-(`Dockerfile`). It needs an always-on instance, because the Gmail listener polls in the background and
-an RFQ can wait days for replies. Serverless platforms such as Vercel don't fit the API.
+(`Dockerfile`). The blueprint uses Render's free plan, which sleeps after about
+15 minutes without visitors: the next visit takes a minute or so to load, and Gmail replies wait until then (they are
+picked up on waking, not lost). For live RFQs that wait days for replies, set `plan: starter` to keep it running. Serverless platforms such as Vercel don't fit the API.
 
 To try the production image locally first:
 
@@ -200,7 +201,7 @@ Then open <http://localhost:8010/api/health>. Sign-in won't complete there unles
 registered in Google, but everything else can be checked.
 
 1. On <https://render.com>: **New → Blueprint**, pick this repository. `render.yaml` defines the service
-   (Starter plan, always on; the free plan sleeps and would stop the reply listener).
+   (free plan, one instance).
 2. Render asks for the secret values. Paste them from your `backend/.env`:
    - Reuse the same `ENCRYPTION_KEY` if you point at the same Neon database, so stored Gmail tokens still decrypt.
    - Set `FRONTEND_URL` to the service URL, e.g. `https://procuregraph.onrender.com`.
