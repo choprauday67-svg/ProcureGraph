@@ -1,34 +1,123 @@
 # ProcureGraph
 
-**Autonomous B2B Sourcing & Quote Orchestration.**
+**Autonomous B2B Sourcing & Quote Orchestration.** Describe a bulk purchase in plain English. An AI agent finds real
+vendors, emails RFQs from your Gmail, reads the quotes that come back in any format, and ranks them by true landed
+cost. You approve every step that matters.
 
-ProcureGraph turns a plain-English bulk purchase request into a full RFQ cycle:
+[![Live demo](https://img.shields.io/badge/Live_demo-procuregraph.onrender.com-FF7A2F?style=for-the-badge)](https://procuregraph.onrender.com)
+
+![Tests](https://img.shields.io/badge/backend_tests-144_passing-2ea44f)
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-Postgres_checkpoints-1C3C3C)
+![React](https://img.shields.io/badge/React_18-TypeScript-3178C6?logo=react&logoColor=white)
+
+## Try Live Demo — No Sign-In Required
+
+**[Open procuregraph.onrender.com](https://procuregraph.onrender.com)** and click **Try Live Demo (No Sign-In)**.
+You don't need a Google account, Gmail permissions or API keys.
+
+You land in your own private workspace, with an RFQ for 500 laptops already waiting for your review:
+
+1. **Compare the quotes** that arrived as a PDF, an Excel sheet and a plain email, ranked by landed cost.
+2. **Click Simulate Vendor Reply** to receive up to five more replies, including revised prices and one from an
+   unknown sender. Watch each one get matched, parsed, checked and re-ranked.
+3. **Review the exceptions**: approve, edit or skip the drafted follow-ups for late or over-budget quotes.
+4. **Click Reset demo** to start over.
+
+The parsing, cost maths, checks and approvals are the real production code. Only the vendor emails and AI extractions
+are pre-recorded, so the demo never sends mail or spends API credits ([details](#guest-demo-internals)).
+
+> The demo runs on a free server that sleeps when idle. If nobody has visited for a while, the first page can take
+> about a minute to load.
+
+## How it works
 
 1. **Parse** the request into a validated `RFQSpec` (Gemini structured output).
-2. **Discover** real B2B vendors with live Tavily web search. No seeded vendor data.
-3. **Pause for you** (Checkpoint 1) to approve vendors and edit contact emails.
-4. **Send** tailored RFQ emails through *your* Gmail account, tagged `[PG-XXXX]`, idempotent per vendor.
+2. **Discover** real B2B vendors with live Tavily web search. There is no seeded vendor data.
+3. **Pause for you** (checkpoint 1) to approve vendors and edit contact emails.
+4. **Send** tailored RFQs through *your* Gmail account, tagged `[PG-XXXX]`, once per vendor.
 5. **Listen** to Gmail for replies, download bodies and attachments, and raise live alerts.
-6. **Parse** any reply format (prose, HTML/Markdown tables, JSON, CSV, PDF, XLSX) into one `NormalizedQuote` schema.
-7. **Evaluate** quotes against budget, deadline and required fields. Exceptions pause for you (Checkpoint 2) with a drafted follow-up.
+6. **Read** any reply format into one `NormalizedQuote` schema.
+7. **Evaluate** against budget, deadline and required fields. Exceptions pause for you (checkpoint 2) with a drafted follow-up.
 
-The workflow is a LangGraph `StateGraph` checkpointed in PostgreSQL (`AsyncPostgresSaver`), so an RFQ can wait days for vendor replies and survive restarts.
+## Architecture
 
-It is multi-user: each person signs in with their own Google account, sends from their own Gmail, and sees
-only their own requests, quotes and alerts (see [Accounts and data isolation](#accounts-and-data-isolation)).
+```mermaid
+flowchart TB
+    buyer(["Buyer"]) <--> ui["React 18 + TypeScript UI"]
+    ui <-->|"REST + live alerts (SSE)"| api["FastAPI backend"]
+    api <-->|"AsyncPostgresSaver checkpoints,<br/>quotes, audit trail"| db[("Neon PostgreSQL")]
+    api -->|"start / resume / retry"| intake
 
-**Want to look around first?** Click **Try Live Demo (No Sign-In)** on the landing page. It needs no Google account and
-no API keys (see [Guest demo](#guest-demo)).
+    subgraph graph1["LangGraph workflow: one durable thread per RFQ"]
+        intake["Parse request"] --> discover["Discover and rank vendors"]
+        discover --> gate1(["PAUSE: buyer approves vendors"])
+        gate1 --> send["Draft and send RFQs"]
+        send --> wait(["PAUSE: wait days for replies"])
+        wait --> parse["Parse quotes"]
+        parse --> evaluate["Evaluate and rank in Python"]
+        evaluate -->|"replies outstanding"| wait
+        evaluate -->|"exceptions"| gate2(["PAUSE: buyer reviews exceptions"])
+        gate2 --> followup["Send approved follow-ups"]
+        followup --> wait
+        evaluate -->|"all quotes in"| done["Final comparison"]
+    end
 
-### What a user sees
+    discover <-->|"live web search"| tavily["Tavily"]
+    intake & discover & send & parse <--> gemini["Google Gemini<br/>retries, then falls back to<br/>gemini-3.1-flash-lite"]
+    send & followup -->|"approved emails"| gmail["Gmail API"]
+    gmail -->|"new replies"| listener["Gmail polling listener<br/>every 30 s"]
+    listener -->|"wakes the paused run"| wait
 
-| Page | Purpose |
-|---|---|
-| `/` | Landing page: how it works, features, pricing, FAQ |
-| `/start` | Onboarding: try the demo, or **Continue with Google** (sign-in + Gmail access), then the first requirement |
-| `/app` | Workspace: requests, vendor approval, quote comparison, exceptions, live alerts. Requires sign-in or the demo |
+    classDef pause fill:#FFE8D6,stroke:#FF7A2F,color:#1a1a1a
+    classDef external fill:#E8F0FE,stroke:#4A76C9,color:#1a1a1a
+    class gate1,wait,gate2 pause
+    class tavily,gemini,gmail,db external
+```
 
----
+Orange steps are durable pauses. The state lives in Postgres, so a run can wait days for an approval or a vendor reply
+and continue from the same point after a restart. (The diagram leaves out a few early exits, such as a request that
+needs clarification.)
+
+## Key engineering highlights
+
+### Stateful human-in-the-loop workflow and recovery
+
+- **Survives restarts.** Every step is checkpointed with LangGraph's `AsyncPostgresSaver`. Runs cut off by a restart or
+  deploy continue at startup, and a Postgres lease stops two processes from running the same request.
+- **Two approval gates.** No RFQ or follow-up is sent until the buyer approves it, and approvals are written to an audit trail.
+- **Retry that resumes.** AI steps try a main and a fallback model with growing waits. If an outage outlasts that, the
+  request stops with a readable message, and **Retry** continues from the failed step, not from the beginning.
+- **No duplicate emails.** A database constraint, `UNIQUE(rfq_id, vendor_id)`, is claimed *before* Gmail is called, so
+  retries and restarts can't send the same RFQ twice.
+
+### Multi-format quote ingestion and versioning
+
+- **Reads what vendors actually send.** PDF (`pdfplumber`, with `pypdf` as backup), Excel (`openpyxl`), CSV (`pandas`),
+  HTML tables (`BeautifulSoup`), Markdown tables, JSON and plain email text.
+- **The AI reads; Python calculates.** Gemini only copies facts out of a reply. Tax/GST, freight, currency conversion,
+  totals and ranking are deterministic `Decimal` maths. A cost the vendor didn't state is flagged, never guessed.
+- **Clean revisions, even after closing.** A revised price becomes v2 of that vendor's quote, not a second row, and
+  keeps any terms the vendor didn't change. This also works after the request has been closed.
+
+### Security and guardrails
+
+- **Budget privacy in three layers.** Intake keeps the target budget in one private field. The requirement text used for
+  vendor ranking, RFQs and follow-ups leaves it out. AI-written RFQ intros are scanned and replaced with a template if they
+  hint at a price limit. The budget is used only inside the app, to flag over-budget quotes.
+- **Prompt-injection defence.** Vendor content is sanitized, fenced as untrusted data and read by a model with no tools.
+  Code, not the model, decides what happens next. Numbers that don't appear in the reply, and text aimed at an AI, go to human review.
+- **Tenant isolation.** Every request, quote and alert belongs to one user, and ownership is checked on each request
+  route. Someone else's RFQ returns 404, as if it didn't exist. Gmail tokens are encrypted at rest.
+- **Locked Sandbox Mode.** With `SANDBOX_ONLY=true` (the default, and on in the live deployment), every RFQ is routed to
+  the signed-in user's own inbox. No real vendor can be emailed.
+
+### Testing
+
+**144 backend tests** cover every quote format, landed-cost maths, injection and budget-leak attempts, tenant isolation,
+AI outages, crash recovery and duplicate sends. The database tests run the real graph against real Postgres.
+See [Tests](#tests).
 
 ## Stack
 
@@ -36,26 +125,27 @@ no API keys (see [Guest demo](#guest-demo)).
 |---|---|
 | API | FastAPI, Pydantic v2, SQLAlchemy 2 (async) + asyncpg, Alembic |
 | Agent | LangGraph + `langgraph-checkpoint-postgres` |
-| LLM | Google Gemini (`langchain-google-genai`) |
+| LLM | Google Gemini (`langchain-google-genai`), with a fallback model |
 | Search | Tavily |
 | Email | Gmail API (OAuth 2.0: `gmail.send`, `gmail.readonly`, `gmail.modify`) |
 | Parsing | pdfplumber, pypdf, openpyxl, pandas, BeautifulSoup |
 | DB | PostgreSQL (Neon) |
 | UI | React 18 + Vite + TypeScript + Tailwind v4, `motion`, lucide-react |
-| Deploy | One Docker image (API serves the built frontend), Render blueprint |
+| Deploy | One Docker image (API serves the built frontend), Render blueprint, Singapore region |
 
 ### Project layout
 
 ```
 backend/
   app/agent/        LangGraph graph, state, runner; nodes/ = intake, discovery, outreach, parser, evaluator
-  app/api/          FastAPI routes: auth (sign-in/session), rfqs, alerts; deps.py = current user + ownership
+  app/api/          FastAPI routes: auth (sign-in/session), rfqs, alerts, demo; deps.py = current user + ownership
   app/demo/         guest demo: sample data, recorded replies, workspace create/reset/cleanup
-  app/services/     gmail_service, gmail_listener, search_service, alert_service
-  app/db/           SQLAlchemy models and session; alembic/ = migrations
+  app/services/     Gmail, reply listener, vendor search, landed-cost maths, alerts
+  app/db/           SQLAlchemy models and session
+  alembic/          database migrations
   tests/            pytest suite
 frontend/src/
-  pages/            Landing, Onboarding, Dashboard
+  pages/            Landing (/), Onboarding (/start), Dashboard (/app)
   components/       workspace panels; components/ui = design primitives and the landing hero
   config/pricing.ts plans shown on the landing page
 Dockerfile, render.yaml   production image and Render blueprint
@@ -63,46 +153,25 @@ Dockerfile, render.yaml   production image and Render blueprint
 
 ---
 
-## 1. Google Cloud Console: Gmail OAuth 2.0 setup
+## Local setup
 
-1. Go to <https://console.cloud.google.com/> and create (or select) a project, e.g. `procuregraph`.
-2. **APIs & Services → Library** → search **Gmail API** → **Enable**.
-3. **APIs & Services → OAuth consent screen** (Google Auth Platform → Branding / Audience / Data access):
-   - User type: **External** (or Internal if you're on Google Workspace).
-   - App name `ProcureGraph`, your support email, developer contact email.
-   - **Data access → Add scopes**:
-     - `https://www.googleapis.com/auth/gmail.send`
-     - `https://www.googleapis.com/auth/gmail.readonly`
-     - `https://www.googleapis.com/auth/gmail.modify`
-   - **Audience → Test users**: add the Gmail address of every person who will sign in (up to 100). While the app is in *Testing*, only test users can authorize, and their Google access expires after 7 days, so they sign in again weekly. See [Known limitations](#known-limitations).
-4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
-   - Application type: **Web application**.
-   - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback` (add the production one when you deploy, see §5)
-   - Copy the **Client ID** and **Client secret** into `backend/.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`).
+You need Python 3.11, Node 22+ and a Postgres database (a free [Neon](https://neon.tech) project works).
+The guest demo needs only `DATABASE_URL`, `ENCRYPTION_KEY` and `SESSION_SECRET`. Add the Gemini, Tavily and Google keys to run live RFQs.
 
-## 2. Other keys
-
-- **Gemini**: <https://aistudio.google.com/apikey> → `GEMINI_API_KEY`.
-- **Tavily**: <https://app.tavily.com/> → `TAVILY_API_KEY`.
-- **Database**: a Neon project (or any Postgres 14+) → `DATABASE_URL` with `sslmode=require`.
-- **Encryption**:
-  ```powershell
-  backend\.venv\Scripts\python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-  ```
-  → `ENCRYPTION_KEY`. Also set `SESSION_SECRET` to any long random string.
-
-## 3. Run locally
-
-Requires Python 3.11 and Node 22+.
+**1. Backend** (Windows PowerShell)
 
 ```powershell
 cd backend
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-copy ..\.env.example .env   # then fill it in
+copy ..\.env.example .env   # then fill it in, see below
 .venv\Scripts\alembic upgrade head
 .venv\Scripts\python run.py
 ```
+
+On macOS or Linux, use `.venv/bin/` instead of `.venv\Scripts\`, and `cp ../.env.example .env`.
+
+**2. Frontend** (second terminal)
 
 ```powershell
 cd frontend
@@ -110,8 +179,8 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:5173>, click **Start free**, then **Continue with Google**, and describe your first purchase.
-Use `localhost`, not `127.0.0.1`: the sign-in cookie is set for `localhost`.
+**3. Open <http://localhost:5173>.** Try the demo, or click **Start free**, then **Continue with Google**, and describe
+your first purchase. Use `localhost`, not `127.0.0.1`: the sign-in cookie is set for `localhost`.
 
 > **Sandbox mode** (on by default): every RFQ is delivered to your own inbox instead of the real vendor, with
 > the intended recipient noted in the body. Reply to those emails yourself, with tables, CSVs or PDFs attached,
@@ -121,9 +190,9 @@ Use `localhost`, not `127.0.0.1`: the sign-in cookie is set for `localhost`.
 > the server refuses live sending and only lets each user send to their own Gmail address. Set it to `false`
 > only when you deliberately want to email real vendors.
 
-### Configuration
+### Environment variables
 
-All settings live in `backend/.env` (template: `.env.example`).
+All settings live in `backend/.env` (template: [`.env.example`](.env.example)), which is never committed.
 
 | Variable | What it does |
 |---|---|
@@ -140,33 +209,43 @@ All settings live in `backend/.env` (template: `.env.example`).
 | `DEMO_ENABLED` | Guest demo on or off (default `true`) |
 | `GMAIL_POLL_SECONDS` | How often each connected mailbox is checked for replies |
 
-### Guest demo
+### Getting the keys
 
-`POST /api/auth/demo` signs a visitor in to their own sample workspace: 500 laptops for Bengaluru, five fictional
-vendors, and quotes that arrived as a PDF (revised once), an Excel sheet and a plain email that is late and over budget.
-**Simulate Vendor Reply** plays the next of five sample replies; **Reset demo** starts over.
+- **Gemini**: <https://aistudio.google.com/apikey> → `GEMINI_API_KEY`.
+- **Tavily**: <https://app.tavily.com/> → `TAVILY_API_KEY`.
+- **Database**: a Neon project (or any Postgres 14+) → `DATABASE_URL` with `sslmode=require`.
+- **Encryption**:
+  ```powershell
+  backend\.venv\Scripts\python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+  ```
+  → `ENCRYPTION_KEY`. Also set `SESSION_SECRET` to any long random string.
 
-- **Real**: reply matching, PDF/Excel/table reading, landed cost, flags, versions, ranking, the approval steps and the audit trail.
-- **Pre-recorded**: the vendor emails and what Gemini would extract from them. RFQs and follow-ups are recorded as sent, but no email leaves the app.
-- **No outside calls**: the Gmail, Gemini and Tavily wrappers refuse demo users, so the demo can't send mail or spend credits.
-- **Private**: each visitor gets a separate hidden user (shown as `demo@procuregraph.local`), so visitors never see each
-  other's data or a real user's. Workspaces are deleted after 24 hours without a visit, when the next demo starts. Starts are rate limited.
+### Google sign-in and Gmail setup
 
-## 4. Tests
+1. Go to <https://console.cloud.google.com/> and create (or select) a project, e.g. `procuregraph`.
+2. **APIs & Services → Library** → search **Gmail API** → **Enable**.
+3. **APIs & Services → OAuth consent screen** (Google Auth Platform → Branding / Audience / Data access):
+   - User type: **External** (or Internal if you're on Google Workspace).
+   - App name `ProcureGraph`, your support email, developer contact email.
+   - **Data access → Add scopes**:
+     - `https://www.googleapis.com/auth/gmail.send`
+     - `https://www.googleapis.com/auth/gmail.readonly`
+     - `https://www.googleapis.com/auth/gmail.modify`
+   - **Audience → Test users**: add the Gmail address of every person who will sign in (up to 100). While the app is in *Testing*, only test users can authorize, and their Google access expires after 7 days, so they sign in again weekly. See [Known limitations](#known-limitations).
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
+   - Application type: **Web application**.
+   - Authorized redirect URI: `http://localhost:8000/api/auth/gmail/callback` (add the production one when you [deploy](#deployment))
+   - Copy the **Client ID** and **Client secret** into `backend/.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`).
+
+## Tests
 
 ```powershell
 cd backend
 .venv\Scripts\python -m pytest -q
 ```
 
-```powershell
-cd frontend
-npx tsc -b
-npm run build
-```
-
-The database tests (locks, quote versions, duplicate messages, the real graph) are skipped unless they get a
-throwaway local Postgres. They empty its tables, so they refuse any host but localhost:
+Without a database this runs 110 tests and skips 34. To run all 144, give it a throwaway local Postgres. Those tests empty
+its tables, so they refuse any host but localhost:
 
 ```powershell
 docker run -d --name pg-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=procuregraph_test -p 127.0.0.1:55432:5432 postgres:17
@@ -176,16 +255,20 @@ docker run -d --name pg-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=procuregra
 $env:TEST_DATABASE_URL = "postgresql://postgres:test@127.0.0.1:55432/procuregraph_test"; .venv\Scripts\python -m pytest -q
 ```
 
-The backend suite covers parsing (every format), sanitizing, landed-cost maths, evaluator rules, idempotent
-sending, the guest demo (isolation, no outside calls, every simulated reply) and the send lock, including that one
-user's run can never email another user's inbox.
+Type-check and build the frontend:
 
-## 5. Deploy (one service on Render)
+```powershell
+cd frontend
+npm run build
+```
+
+## Deployment
 
 The API serves the built frontend from the same origin, so the whole app is one Docker service
-(`Dockerfile`). The blueprint uses Render's free plan, which sleeps after about
-15 minutes without visitors: the next visit takes a minute or so to load, and Gmail replies wait until then (they are
-picked up on waking, not lost). For live RFQs that wait days for replies, set `plan: starter` to keep it running. Serverless platforms such as Vercel don't fit the API.
+(`Dockerfile`). The blueprint uses Render's free plan, which sleeps after about 15 minutes without visitors: the next
+visit takes a minute or so to load, and Gmail replies wait until then (they are picked up on waking, not lost). For live
+RFQs that wait days for replies, set `plan: starter` to keep it running. Serverless platforms such as Vercel don't fit
+the API.
 
 To try the production image locally first:
 
@@ -204,8 +287,9 @@ registered in Google, but everything else can be checked.
    (free plan, one instance).
 2. Render asks for the secret values. Paste them from your `backend/.env`:
    - Reuse the same `ENCRYPTION_KEY` if you point at the same Neon database, so stored Gmail tokens still decrypt.
-   - Set `FRONTEND_URL` to the service URL, e.g. `https://procuregraph.onrender.com`.
-   - Set `GOOGLE_REDIRECT_URI` to that URL plus `/api/auth/gmail/callback`.
+   - **Don't copy the localhost values for these two:** set `FRONTEND_URL` to the service URL, e.g.
+     `https://procuregraph.onrender.com`, and `GOOGLE_REDIRECT_URI` to that URL plus `/api/auth/gmail/callback`.
+     Otherwise Google sign-in returns people to localhost.
    - `SESSION_SECRET` is generated for you.
 3. In Google Cloud Console → **Credentials → your OAuth client**:
    - Add the production redirect URI next to the localhost one.
@@ -221,7 +305,21 @@ Run **one instance only** (the blueprint does). Sign-in state and the live alert
 Before strangers can sign in without being listed as test users, Google must verify the app. That
 includes a third-party security assessment (CASA). Until then the app works for listed test users only.
 
-## Accounts and data isolation
+## Design details
+
+### Guest demo internals
+
+`POST /api/auth/demo` signs a visitor in to their own sample workspace: 500 laptops for Bengaluru, five fictional
+vendors, and quotes that arrived as a PDF (revised once), an Excel sheet and a plain email that is late and over budget.
+**Simulate Vendor Reply** plays the next of five sample replies; **Reset demo** starts over.
+
+- **Real**: reply matching, PDF/Excel/table reading, landed cost, flags, versions, ranking, the approval steps and the audit trail.
+- **Pre-recorded**: the vendor emails and what Gemini would extract from them. RFQs and follow-ups are recorded as sent, but no email leaves the app.
+- **No outside calls**: the Gmail, Gemini and Tavily wrappers refuse demo users, so the demo can't send mail or spend credits.
+- **Private**: each visitor gets a separate hidden user (shown as `demo@procuregraph.local`), so visitors never see each
+  other's data or a real user's. Workspaces are deleted after 24 hours without a visit, when the next demo starts. Starts are rate limited.
+
+### Accounts and data isolation
 
 - Everyone signs in with their own Google account. That one consent both identifies them and connects *their* Gmail.
 - RFQs go out from the signed-in person's own mailbox, and the listener only matches replies in that mailbox
@@ -233,7 +331,7 @@ includes a third-party security assessment (CASA). Until then the app works for 
 - With `SANDBOX_ONLY=true`, each user can only send to their own inbox. Leave `SANDBOX_ALLOWED_RECIPIENTS`
   empty on a shared server: any address listed there is open to every user.
 
-## Security notes
+### Security notes
 
 - Vendor emails and attachments are untrusted. They are sanitized, wrapped in `<untrusted_vendor_content>` tags, sent to an LLM with no tools bound, and graph routing is decided by code over typed fields only.
 - The LLM only copies facts out of a reply. Totals, currency conversion, budget and date checks, and ranking are plain Python in `app/services/costing.py`. Extracted numbers that don't appear in the reply, and text aimed at an AI system, send the quote to human review.
@@ -242,7 +340,7 @@ includes a third-party security assessment (CASA). Until then the app works for 
 - `UNIQUE(rfq_id, vendor_id)` on `sent_threads` is claimed *before* `messages.send`, so retries never double-send.
 - Every inbound message, detected format, extracted quote JSON and human approval is written to the audit tables.
 
-## How replies become quotes
+### How replies become quotes
 
 - **Matching**: Gmail thread, then `In-Reply-To`/`References`, then the RFQ tag plus the sender's address or company
   domain. An unknown sender who quotes the tag in the subject is shown but never ranked. Bounces and
