@@ -8,7 +8,8 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.agent.common import set_status, spec_summary
+from app.agent.common import UNTRUSTED_SYSTEM_RULES, set_status, spec_summary, wrap_untrusted
+from app.agent.guardrails import WEB_TAG
 from app.agent.llm import text as llm_text
 from app.agent.state import ProcurementState
 from app.db.models import RFQ, SentThread, Vendor
@@ -37,11 +38,11 @@ async def _intro(spec: dict, vendor: dict, sender: Optional[str]) -> str:
     system = (
         "Write a 2-3 sentence professional opening paragraph for a B2B Request for Quotation email. "
         "Mention the vendor by company name and why they were selected (from the fit reasoning). "
-        "No greeting line, no sign-off, no placeholders, no prices. Plain text only."
+        "No greeting line, no sign-off, no placeholders, no prices. Plain text only.\n\n" + UNTRUSTED_SYSTEM_RULES
     )
+    about = f"Vendor: {vendor.get('name')} ({vendor.get('domain')})\nWhy selected: {vendor.get('fit_reasoning')}"
     user = (
-        f"Vendor: {vendor.get('name')} ({vendor.get('domain')})\n"
-        f"Why selected: {vendor.get('fit_reasoning')}\n"
+        f"{wrap_untrusted(about, WEB_TAG, 2000)}\n"
         f"Requirement:\n{spec_summary(spec)}"
     )
     try:

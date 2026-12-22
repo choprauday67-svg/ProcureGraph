@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from langgraph.types import interrupt
@@ -16,9 +16,11 @@ from sqlalchemy import select
 from app.agent.common import set_status, spec_summary
 from app.agent.llm import text as llm_text
 from app.agent.state import ProcurementState
+from app.config import get_settings
 from app.db.models import RFQ, FollowUp, InboundMessage, Quote, SentThread, Vendor
 from app.db.session import session_scope
 from app.services import alert_service, gmail_service
+from app.services.costing import FxTable, delivery_overrun_days, rank_quotes
 
 log = logging.getLogger(__name__)
 
@@ -32,47 +34,75 @@ FIELD_LABELS = {
 }
 
 
-def assess_quote(q: dict, spec: dict) -> tuple[list[str], str]:
-    """Return (reasons, severity). Empty reasons == quote is acceptable."""
-    reasons: list[str] = []
-    severity = "warning"
+CONFIRM_FIGURES = "Please confirm your unit price, tax, shipping and total for the full quantity"
+
+
+def quote_issues(
+    q: dict, spec: dict, *, fx: Optional[FxTable] = None, needed_by: Optional[date] = None,
+    quoted_on: Optional[date] = None,
+) -> list[tuple[str, str, bool]]:
+    """[(reason shown to the buyer, what to ask the vendor, is critical)]. Every comparison is plain code."""
+    issues: list[tuple[str, str, bool]] = []
+
+    def add(reason: str, ask: Optional[str] = None, critical: bool = False) -> None:
+        issues.append((reason, ask or reason, critical))
+
     status = q.get("quote_status")
     if status == "declined":
-        return [], "warning"
+        return []
+    if q.get("extraction_failed"):
+        return [("Could not read this reply automatically: check the original email",
+                 "We could not open or read your quotation. Please resend it as text, PDF or Excel", True)]
     if status == "clarification_needed":
-        reasons.append("Vendor needs clarification before quoting")
-        severity = "critical"
+        add("Vendor needs clarification before quoting", critical=True)
+    elif any(n.startswith("Vendor question:") for n in q.get("anomalies_or_notes") or []):
+        add("Vendor asked a question")
 
-    budget = spec.get("target_budget_per_unit")
-    unit = q.get("unit_price")
+    budget, unit = spec.get("target_budget_per_unit"), q.get("unit_price")
     if budget and unit is not None:
-        spec_cur = (spec.get("currency") or "").upper()
-        q_cur = (q.get("currency") or "").upper()
-        if spec_cur and q_cur and spec_cur != q_cur:
-            reasons.append(f"Quoted in {q_cur}, budget is in {spec_cur}: verify conversion")
-        elif unit > budget:
-            pct = (unit - budget) / budget * 100
-            reasons.append(f"Over budget: {q_cur} {unit:,.0f}/unit vs target {budget:,.0f} (+{pct:.1f}%)")
-            if pct > 15:
-                severity = "critical"
+        spec_cur, q_cur = (spec.get("currency") or "").upper(), (q.get("currency") or "").upper()
+        rate = 1.0 if not spec_cur or not q_cur else (fx or get_settings().fx).rate(q_cur, spec_cur)
+        if rate is None:
+            add(f"Quoted in {q_cur}, budget is in {spec_cur}: verify conversion", f"Please also quote in {spec_cur}")
+        elif unit * rate > budget:
+            pct = (unit * rate - budget) / budget * 100
+            converted = f" (about {spec_cur} {unit * rate:,.0f})" if rate != 1.0 else ""
+            add(f"Over budget: {q_cur} {unit:,.0f}/unit{converted} vs target {budget:,.0f} (+{pct:.1f}%)",
+                "Price: ask for their best price for the full volume", pct > 15)
 
-    deadline = spec.get("deadline_days")
-    lead = q.get("lead_time_days")
-    if deadline and lead is not None and lead > deadline:
-        reasons.append(f"Lead time {lead} days exceeds required {deadline} days")
-        severity = "critical"
+    deadline, lead = spec.get("deadline_days"), q.get("lead_time_days")
+    if lead is not None:
+        if deadline and lead > deadline:
+            add(f"Lead time {lead} days exceeds required {deadline} days", critical=True)
+        elif needed_by and quoted_on:
+            late = delivery_overrun_days(needed_by=needed_by, quoted_on=quoted_on, lead_time_days=lead)
+            if late > 0:
+                add(f"Lead time {lead} days from {quoted_on:%d %b} arrives {late} day(s) after {needed_by:%d %b %Y}",
+                    f"Delivery is needed by {needed_by:%d %b %Y}: ask whether that is possible", True)
 
     missing = q.get("missing_fields") or []
     if missing:
-        reasons.append("Missing: " + ", ".join(FIELD_LABELS.get(f, f) for f in missing))
-
+        add("Missing: " + ", ".join(FIELD_LABELS.get(f, f) for f in missing))
+    if q.get("quantity_matches") is False:
+        add(f"Quoted for {q.get('quantity')} units instead of {spec.get('quantity')}",
+            f"Please quote for the full {spec.get('quantity')} units")
+    for d in q.get("discrepancies") or []:
+        add(d, f"{d}. Please confirm the correct figure")
     if unit is not None and not q.get("specs_matched"):
-        reasons.append("Offer does not confirm all required specifications")
-
+        add("Offer does not confirm all required specifications")
+    if q.get("unverified_numbers"):
+        add("Not found in the vendor's reply, verify manually: " + ", ".join(q["unverified_numbers"]), CONFIRM_FIGURES)
+    if q.get("injection_suspected"):
+        add("Reply contains text aimed at an AI system: verify every figure against the original", CONFIRM_FIGURES, True)
     if (q.get("confidence_score") or 0) < 0.5 and status != "clarification_needed":
-        reasons.append(f"Low extraction confidence ({q.get('confidence_score')}): verify manually")
+        add(f"Low extraction confidence ({q.get('confidence_score')}): verify manually", CONFIRM_FIGURES)
+    return issues
 
-    return reasons, severity
+
+def assess_quote(q: dict, spec: dict, **kw) -> tuple[list[str], str]:
+    """Return (reasons, severity). Empty reasons == quote is acceptable."""
+    issues = quote_issues(q, spec, **kw)
+    return [i[0] for i in issues], "critical" if any(i[2] for i in issues) else "warning"
 
 
 ANSWER_PLACEHOLDER = "[YOUR ANSWER - fill in before sending]"
@@ -100,8 +130,9 @@ async def draft_followup(spec: dict, q: dict, reasons: list[str], rfq_id: str) -
         "section written by the buyer is added after your text. Plain text, include a greeting, and end with "
         "exactly the line ANSWERS_GO_HERE followed by a sign-off as 'Procurement Team'. Do not invent facts."
     )
+    shareable = {k: v for k, v in spec.items() if k != "target_budget_per_unit"}  # the model can't leak what it never sees
     user = (
-        f"Supplier: {q.get('vendor_name')}\nRequirement:\n{spec_summary(spec)}\n\n"
+        f"Supplier: {q.get('vendor_name')}\nRequirement:\n{spec_summary(shareable)}\n\n"
         f"Issues to address:\n- " + "\n- ".join(reasons)
         + (f"\n\nFields to request: {', '.join(missing)}" if missing else "")
     )
@@ -125,36 +156,83 @@ async def draft_followup(spec: dict, q: dict, reasons: list[str], rfq_id: str) -
     return subject, body
 
 
+def quote_dict(row: Quote) -> dict:
+    return {**(row.normalized or {}), "quote_id": row.id, "inbound_message_id": row.inbound_message_id,
+            "version": row.version, "is_latest": row.is_latest}
+
+
+async def quotes_to_evaluate(rfq_id: str, evaluated: set[str]) -> tuple[list[tuple[dict, Optional[date]]], set[str]]:
+    """([(quote, date received)], ids of all stored quotes), read from the database.
+
+    The database rather than graph state is the source of truth, so a quote stored just before a crash, or
+    outside the graph, is still evaluated. Superseded versions are skipped.
+    """
+    async with session_scope() as s:
+        rows = (await s.execute(
+            select(Quote, InboundMessage.received_at)
+            .outerjoin(InboundMessage, InboundMessage.id == Quote.inbound_message_id)
+            .where(Quote.rfq_id == rfq_id).order_by(Quote.created_at)
+        )).all()
+    todo = [
+        (quote_dict(q), (received or q.created_at).date()) for q, received in rows
+        if q.id not in evaluated and (q.is_latest or (q.normalized or {}).get("extraction_failed"))
+    ]
+    return todo, {q.id for q, _ in rows}
+
+
 async def evaluate_quotes(state: ProcurementState) -> dict:
     rfq_id = state["rfq_id"]
     spec = state["rfq_spec"]
     evaluated = set(state.get("evaluated_quote_ids") or [])
-    new_quotes = [q for q in state.get("normalized_quotes") or [] if q.get("quote_id") not in evaluated]
+    new_quotes, all_ids = await quotes_to_evaluate(rfq_id, evaluated)
+    evaluated |= all_ids
+    async with session_scope() as s:
+        rfq = await s.get(RFQ, rfq_id)
+        needed_by = None
+        if rfq and rfq.created_at and spec.get("deadline_days"):
+            needed_by = rfq.created_at.date() + timedelta(days=spec["deadline_days"])
 
     exceptions: list[dict] = list(state.get("exception_queue") or [])
-    for q in new_quotes:
-        evaluated.add(q["quote_id"])
+    for q, quoted_on in new_quotes:
         if q.get("quote_status") == "declined":
             await alert_service.emit(f"{q['vendor_name']} declined to quote", rfq_id=rfq_id, level="info", kind="quote_declined")
             continue
-        reasons, severity = assess_quote(q, spec)
-        if not reasons:
-            continue
-        subject, body = await draft_followup(spec, q, reasons, rfq_id)
-        async with session_scope() as s:
-            fu = FollowUp(
-                rfq_id=rfq_id, vendor_id=q["vendor_id"], quote_id=q.get("quote_id"),
-                reasons=reasons, draft_subject=subject, draft_body=body,
+        if q.get("sender_verified") is False:
+            # Nobody we contacted, so there is no vendor to follow up with: the buyer decides.
+            await alert_service.emit(
+                f"{q['vendor_name']} replied to {rfq_id} but isn't one of your approved vendors. "
+                "Their quote is shown but not ranked.",
+                rfq_id=rfq_id, level="critical", kind="unknown_sender", payload={"quote_id": q["quote_id"]},
             )
-            s.add(fu)
-            await s.flush()
-            fu_id = fu.id
+            continue
+        issues = quote_issues(q, spec, needed_by=needed_by, quoted_on=quoted_on)
+        if not issues:
+            continue
+        reasons = [i[0] for i in issues]
+        severity = "critical" if any(i[2] for i in issues) else "warning"
+        async with session_scope() as s:
+            existing = (await s.execute(select(FollowUp).where(FollowUp.quote_id == q["quote_id"]))).scalars().first()
+        if existing is not None:  # this node ran before and was interrupted
+            if existing.status != "DRAFT":
+                continue
+            fu_id, subject, body = existing.id, existing.draft_subject, existing.draft_body
+        else:
+            asks = list(dict.fromkeys(i[1] for i in issues))
+            subject, body = await draft_followup(spec, q, asks, rfq_id)
+            async with session_scope() as s:
+                fu = FollowUp(
+                    rfq_id=rfq_id, vendor_id=q["vendor_id"], quote_id=q["quote_id"],
+                    reasons=reasons, draft_subject=subject, draft_body=body,
+                )
+                s.add(fu)
+                await s.flush()
+                fu_id = fu.id
         exceptions.append(
             {
                 "exception_id": str(uuid.uuid4()),
                 "vendor_id": q["vendor_id"],
                 "vendor_name": q["vendor_name"],
-                "quote_id": q.get("quote_id"),
+                "quote_id": q["quote_id"],
                 "reasons": reasons,
                 "severity": severity,
                 "followup_id": fu_id,
@@ -232,15 +310,27 @@ async def send_followups(state: ProcurementState) -> dict:
         rfq = await s.get(RFQ, rfq_id)
         sandbox = rfq.sandbox_redirect_email if rfq else None
 
-    sent_any = False
+    unsure: list[str] = []
+    outdated: list[str] = []
     for d in decisions:
         fu_id = d.get("followup_id")
         async with session_scope() as s:
             fu = await s.get(FollowUp, fu_id) if fu_id else None
             if fu is None or fu.rfq_id != rfq_id or fu.status in ("SENT", "SKIPPED"):
                 continue  # idempotent: already handled
+            if fu.status == "APPROVED":
+                # A previous attempt stopped between claiming this and recording the result, so Gmail may
+                # already have sent it. Never resend blindly.
+                fu.status = "FAILED"
+                unsure.append(fu.vendor_id)
+                continue
             if d.get("action") != "send":
                 fu.status = "SKIPPED"
+                continue
+            quote = await s.get(Quote, fu.quote_id) if fu.quote_id else None
+            if quote is not None and not quote.is_latest and not (quote.normalized or {}).get("extraction_failed"):
+                fu.status = "SKIPPED"  # it asks about a quote the vendor has already replaced
+                outdated.append((quote.normalized or {}).get("vendor_name") or fu.vendor_id)
                 continue
             fu.draft_subject = d.get("subject") or fu.draft_subject
             fu.draft_body = d.get("body") or fu.draft_body
@@ -267,6 +357,10 @@ async def send_followups(state: ProcurementState) -> dict:
 
         await alert_service.audit("followup_approved", rfq_id=rfq_id, actor="human", data={"followup_id": fu_id, "to": to})
         if not to:
+            async with session_scope() as s:
+                (await s.get(FollowUp, fu_id)).status = "FAILED"
+            await alert_service.emit(f"Follow-up to {vendor_name} not sent: no email address", rfq_id=rfq_id,
+                                     level="critical", kind="followup_failed")
             continue
         try:
             res = await gmail_service.send_message(
@@ -275,7 +369,7 @@ async def send_followups(state: ProcurementState) -> dict:
             async with session_scope() as s:
                 fu = await s.get(FollowUp, fu_id)
                 fu.status, fu.sent_at, fu.gmail_message_id = "SENT", datetime.now(timezone.utc), res.gmail_message_id
-            sent_any = True
+                fu.rfc822_message_id = res.rfc822_message_id
             await alert_service.emit(f"Follow-up sent to {vendor_name}", rfq_id=rfq_id, level="info", kind="followup_sent")
         except Exception as exc:
             async with session_scope() as s:
@@ -283,35 +377,42 @@ async def send_followups(state: ProcurementState) -> dict:
                 fu.status = "FAILED"
             await alert_service.emit(f"Follow-up to {vendor_name} failed: {exc}", rfq_id=rfq_id, level="critical", kind="followup_failed")
 
+    for name in outdated:
+        await alert_service.emit(f"Follow-up to {name} not sent: they have since sent a revised quote",
+                                 rfq_id=rfq_id, level="info", kind="followup_outdated")
+    if unsure:
+        await alert_service.emit(
+            f"{len(unsure)} follow-up(s) were interrupted while sending. Check your Gmail Sent folder before resending.",
+            rfq_id=rfq_id, level="critical", kind="followup_failed")
+
     await set_status(rfq_id, "AWAITING_QUOTES")
     return {"approved_followups": [], "status": "AWAITING_QUOTES"}
 
 
 async def route_after_followups(state: ProcurementState) -> str:
+    new, _ = await quotes_to_evaluate(state["rfq_id"], set(state.get("evaluated_quote_ids") or []))
+    if new:  # replies parsed while the review was open
+        return "evaluate_quotes"
     return "finalize" if await all_vendors_answered(state["rfq_id"]) else "await_quotes"
 
 
 async def best_quote(rfq_id: str) -> Optional[dict]:
-    """Lowest landed cost among each vendor's latest quote (a revision replaces the earlier one)."""
-    best: Optional[dict] = None
+    """The best of each vendor's latest quote, compared in the RFQ's currency (see costing.rank_quotes)."""
     async with session_scope() as s:
-        rows = (await s.execute(
-            select(Quote).where(Quote.rfq_id == rfq_id).order_by(Quote.created_at.desc())
-        )).scalars().all()
-    latest: dict[str, dict] = {}
-    for r in rows:
-        latest.setdefault(r.vendor_id or r.id, dict(r.normalized or {}))
-    for q in latest.values():
-        if q.get("total_landed_cost") and q.get("quote_status") in ("complete_quote", "partial_quote"):
-            if best is None or q["total_landed_cost"] < best["total_landed_cost"]:
-                best = q
-    return best
+        rfq = await s.get(RFQ, rfq_id)
+        rows = (await s.execute(select(Quote).where(Quote.rfq_id == rfq_id, Quote.is_latest.is_(True)))).scalars().all()
+    spec = (rfq.rfq_spec if rfq else None) or {}
+    ranked = rank_quotes([quote_dict(r) for r in rows], spec.get("currency"), get_settings().fx)
+    return next((q for q in ranked if q["is_best"]), None)
 
 
 def best_summary(best: Optional[dict]) -> str:
     if not best:
-        return " No priced quotes were received."
-    return f" Best landed cost: {best['vendor_name']} at {best['currency']} {best['total_landed_cost']:,.0f}."
+        return " No comparable priced quotes were received."
+    converted = ""
+    if best.get("base_currency") and best["base_currency"] != best["currency"]:
+        converted = f" (about {best['base_currency']} {best['total_in_base_currency']:,.0f})"
+    return f" Best landed cost: {best['vendor_name']} at {best['currency']} {best['total_landed_cost']:,.0f}{converted}."
 
 
 async def finalize(state: ProcurementState) -> dict:

@@ -312,6 +312,11 @@ class FullMessage:
     date: Optional[datetime]
     label_ids: list[str]
     is_own_outbound: bool = False
+    rfc822_message_id: str = ""
+    in_reply_to: str = ""
+    references: str = ""
+    auto_submitted: str = ""
+    content_type: str = ""
     body_text: str = ""
     body_html: str = ""
     attachments: list[AttachmentData] = field(default_factory=list)
@@ -332,8 +337,13 @@ async def save_history_cursor(email: str, history_id: str) -> None:
             row.last_history_id = history_id
 
 
-async def list_new_message_ids(user: str, since_history_id: Optional[str]) -> tuple[list[str], Optional[str]]:
-    """Return (message ids added since cursor, new cursor). Falls back to a subject search if history expired."""
+async def list_new_message_ids(
+    user: str, since_history_id: Optional[str], rfq_ids: list[str] | None = None
+) -> tuple[list[str], Optional[str]]:
+    """Return (message ids added since cursor, new cursor).
+
+    If the history has expired (Gmail keeps about a week), search for anything mentioning one of `rfq_ids`.
+    """
     if since_history_id:
         try:
             ids: list[str] = []
@@ -367,14 +377,24 @@ async def list_new_message_ids(user: str, since_history_id: Optional[str]) -> tu
                 raise
             log.warning("Gmail historyId expired; falling back to search")
 
-    resp = await _call(user,
-        lambda svc: svc.users()
-        .messages()
-        .list(userId="me", q='subject:"[PG-" newer_than:14d', maxResults=100)
-        .execute()
-    )
+    # Take the new cursor first: mail that arrives during the search is then seen by the next poll.
     profile = await _call(user, lambda svc: svc.users().getProfile(userId="me").execute())
-    return [m["id"] for m in resp.get("messages", [])], str(profile.get("historyId"))
+    found: list[str] = []
+    rfq_ids = rfq_ids or []
+    for i in range(0, len(rfq_ids), 20):
+        query = "{" + " ".join(f'"{r}"' for r in rfq_ids[i : i + 20]) + "} newer_than:60d"  # {a b} means a OR b
+        page_token = None
+        while True:
+            def _search(svc, q=query, pt=page_token):
+                return svc.users().messages().list(
+                    userId="me", q=q, maxResults=100, pageToken=pt, includeSpamTrash=True).execute()
+
+            resp = await _call(user, _search)
+            found += [m["id"] for m in resp.get("messages", [])]
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+    return list(dict.fromkeys(found)), str(profile.get("historyId"))
 
 
 def _b64(data: str) -> bytes:
@@ -387,11 +407,15 @@ async def get_message_full(user: str, message_id: str) -> FullMessage:
     )
     headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
     from_addr = headers.get("from", "")
+    # Gmail's own receive time; the Date header is written by the sender and could reorder quote versions.
     date = None
-    try:
-        date = parsedate_to_datetime(headers["date"]) if headers.get("date") else None
-    except (TypeError, ValueError):
-        pass
+    if msg.get("internalDate"):
+        date = datetime.fromtimestamp(int(msg["internalDate"]) / 1000, tz=timezone.utc)
+    else:
+        try:
+            date = parsedate_to_datetime(headers["date"]) if headers.get("date") else None
+        except (TypeError, ValueError):
+            pass
 
     out = FullMessage(
         id=msg["id"],
@@ -403,6 +427,11 @@ async def get_message_full(user: str, message_id: str) -> FullMessage:
         date=date,
         label_ids=msg.get("labelIds", []),
         is_own_outbound=OUTBOUND_HEADER.lower() in headers,
+        rfc822_message_id=headers.get("message-id", ""),
+        in_reply_to=headers.get("in-reply-to", ""),
+        references=headers.get("references", ""),
+        auto_submitted=headers.get("auto-submitted", ""),
+        content_type=headers.get("content-type", ""),
     )
 
     pending_attachments: list[tuple[str, str, str, int]] = []

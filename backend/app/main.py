@@ -36,6 +36,7 @@ async def lifespan(app: FastAPI):
         await open_checkpointer()
         app.state.checkpointer_ok = True
         runner.get_graph()
+        await runner.recover_interrupted_runs()
         listener_task = asyncio.create_task(gmail_listener.run_forever(stop))
     except Exception as exc:  # keep the API up so /api/health can explain what's wrong
         log.exception("Startup incomplete: %s", exc)

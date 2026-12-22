@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import { ChevronDown, FileSpreadsheet, FileText, FileJson, Mail, Table2, Layers, Trophy } from "lucide-react";
-import type { NormalizedQuote, RFQDetail, SourceFormat } from "../api/client";
+import type { RFQDetail, SourceFormat } from "../api/client";
 import { FIELD_LABEL, FORMAT_LABEL, QUOTE_STATUS_LABEL, cx, money, timeAgo } from "../lib/format";
 import { Badge, Empty, Panel } from "@/components/ui/primitives";
 
@@ -15,31 +15,21 @@ const FORMAT_ICON: Record<SourceFormat, typeof Mail> = {
   mixed: Layers,
 };
 
-function latestPerVendor(quotes: NormalizedQuote[]) {
-  const m = new Map<string, NormalizedQuote>();
-  for (const q of quotes) {
-    const prev = m.get(q.vendor_id);
-    if (!prev || prev.created_at < q.created_at) m.set(q.vendor_id, q);
-  }
-  return [...m.values()];
-}
-
 export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
   const [open, setOpen] = useState<string | null>(null);
   const spec = rfq.rfq_spec;
   const budget = spec.target_budget_per_unit ?? null;
   const deadline = spec.deadline_days ?? null;
 
-  const rows = useMemo(() => {
-    const list = latestPerVendor(rfq.quotes);
-    return list.sort((a, b) => {
-      if (a.quote_status === "declined" && b.quote_status !== "declined") return 1;
-      if (b.quote_status === "declined" && a.quote_status !== "declined") return -1;
-      return (a.total_landed_cost ?? Infinity) - (b.total_landed_cost ?? Infinity);
-    });
-  }, [rfq.quotes]);
-
-  const best = rows.find((r) => r.total_landed_cost != null && r.quote_status !== "declined" && r.specs_matched) ?? rows.find((r) => r.total_landed_cost != null && r.quote_status !== "declined");
+  // The server decides which version is current, what is comparable, and the order.
+  const rows = useMemo(
+    () =>
+      rfq.quotes
+        .filter((q) => q.is_latest)
+        .sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || Number(a.quote_status === "declined") - Number(b.quote_status === "declined")),
+    [rfq.quotes],
+  );
+  const best = rows.find((r) => r.is_best);
   const awaiting = rfq.sent_threads.filter((t) => t.status === "SENT" && !rows.some((r) => r.vendor_id === t.vendor_id));
   const vendorName = (id: string) => rfq.vendors.find((v) => v.vendor_id === id)?.name ?? "Vendor";
 
@@ -84,7 +74,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
             <tbody>
               {rows.map((q, i) => {
                 const isBest = best?.quote_id === q.quote_id;
-                const overBudget = budget != null && q.unit_price != null && q.unit_price > budget;
+                const overBudget = budget != null && q.unit_price != null && q.currency === q.base_currency && q.unit_price > budget;
                 const late = deadline != null && q.lead_time_days != null && q.lead_time_days > deadline;
                 const Icon = FORMAT_ICON[q.source_format];
                 const expanded = open === q.quote_id;
@@ -100,6 +90,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                         <div className="font-medium leading-snug">{q.vendor_name}</div>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
                           {isBest && <Badge tone="emerald">Best landed cost</Badge>}
+                          {q.version > 1 && <Badge tone="work">Revised, v{q.version}</Badge>}
                           {timeAgo(q.created_at)}
                         </div>
                       </td>
@@ -112,9 +103,17 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                         {money(q.unit_price, q.currency)}
                         {overBudget && budget && <div className="text-[11px]">+{(((q.unit_price! - budget) / budget) * 100).toFixed(1)}% vs budget</div>}
                       </td>
-                      <td className="num whitespace-nowrap px-2 py-3 text-right">{q.tax_rate_percent != null ? `${q.tax_rate_percent}%` : "—"}</td>
-                      <td className="num whitespace-nowrap px-2 py-3 text-right">{money(q.shipping_cost, q.currency)}</td>
-                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right font-semibold", isBest ? "text-emerald-ink" : "text-ink")}>{money(q.total_landed_cost, q.currency)}</td>
+                      <td className="num whitespace-nowrap px-2 py-3 text-right">{q.tax_rate_percent == null ? "Not specified" : q.tax_status === "included" ? "Included" : `${q.tax_rate_percent}%`}</td>
+                      <td className="num whitespace-nowrap px-2 py-3 text-right">{q.shipping_cost == null ? "Not specified" : q.shipping_status === "included" ? "Included" : money(q.shipping_cost, q.currency)}</td>
+                      <td className={cx("num whitespace-nowrap px-2 py-3 text-right font-semibold", isBest ? "text-emerald-ink" : "text-ink")}>
+                        {money(q.total_landed_cost, q.currency)}
+                        {q.currency !== q.base_currency && q.total_in_base_currency != null && (
+                          <div className="text-[11px] font-normal text-ink-faint">≈ {money(q.total_in_base_currency, q.base_currency)}</div>
+                        )}
+                        {q.rank == null && q.total_landed_cost != null && q.not_comparable_reason && (
+                          <div className="text-[11px] font-normal text-accent-ink" title={q.not_comparable_reason}>Not ranked</div>
+                        )}
+                      </td>
                       <td className={cx("num whitespace-nowrap px-2 py-3 text-right", late && "text-accent-ink")}>{q.lead_time_days != null ? `${q.lead_time_days} d` : "—"}</td>
                       <td className="max-w-[160px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.warranty_terms ?? ""}>{q.warranty_terms ?? "—"}</td>
                       <td className="max-w-[140px] truncate px-2 py-3 text-[13px] text-ink-muted" title={q.payment_terms ?? ""}>{q.payment_terms ?? "—"}</td>
@@ -144,6 +143,7 @@ export function QuoteComparisonMatrix({ rfq }: { rfq: RFQDetail }) {
                             <div>
                               <p className="mb-1 text-ink-faint">Missing</p>
                               <p>{q.missing_fields.length ? q.missing_fields.map((f) => FIELD_LABEL[f] ?? f).join(", ") : "Nothing"}</p>
+                              {q.not_comparable_reason && <p className="mt-1 text-ink-muted">Not ranked: {q.not_comparable_reason}</p>}
                             </div>
                             <div>
                               <p className="mb-1 text-ink-faint">Notes</p>

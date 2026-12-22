@@ -6,6 +6,8 @@ from typing import Annotated, Literal, Optional, TypedDict
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.services.costing import to_number
+
 Status = Literal[
     "INTAKE",
     "NEEDS_CLARIFICATION",
@@ -20,6 +22,9 @@ Status = Literal[
 
 SourceFormat = Literal["unstructured_text", "json", "csv", "html_table", "pdf", "excel", "mixed"]
 QuoteStatus = Literal["complete_quote", "partial_quote", "clarification_needed", "declined"]
+ShippingStatus = Literal["charged", "included", "not_stated"]
+TaxStatus = Literal["charged", "included", "exempt", "not_stated"]
+LeadTimeUnit = Literal["days", "business_days", "weeks", "months"]
 
 
 def _merge_dict(a: dict, b: dict) -> dict:
@@ -128,20 +133,56 @@ class NormalizedQuote(BaseModel):
     missing_fields: list[str] = Field(default_factory=list)
     anomalies_or_notes: list[str] = Field(default_factory=list)
     confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    # Cost breakdown, computed by services/costing.py
+    quantity: Optional[int] = None
+    quantity_matches: bool = True
+    subtotal: Optional[float] = None
+    tax_amount: Optional[float] = None
+    tax_status: TaxStatus = "not_stated"
+    shipping_status: ShippingStatus = "not_stated"
+    incoterms: Optional[str] = None
+    vendor_stated_total: Optional[float] = None
+    currency_assumed: bool = False
+    cost_flags: list[str] = Field(default_factory=list, description="Why no landed cost could be computed")
+    discrepancies: list[str] = Field(default_factory=list, description="Numbers that contradict each other")
+    # Trust checks, set by code
+    sender_verified: bool = True
+    injection_suspected: bool = False
+    unverified_numbers: list[str] = Field(default_factory=list, description="Extracted values not found in the reply")
+    extraction_failed: bool = False
 
 
 class QuoteExtraction(BaseModel):
-    """What the LLM is allowed to fill. Identity & format fields are set by code, never by vendor text."""
+    """What the LLM is allowed to fill: facts copied from the reply, never a calculation.
+
+    Identity and format fields are set by code, never by vendor text; so are all totals and rankings.
+    """
 
     quote_status: QuoteStatus
     unit_price: Optional[float] = Field(default=None, description="Per-unit price before tax, numeric only")
     currency: Optional[str] = Field(default=None, description="ISO 4217 code if stated")
     tax_rate_percent: Optional[float] = Field(default=None, description="e.g. 18 for 18% GST")
+    tax_amount: Optional[float] = Field(default=None, description="Total tax (GST/VAT) money amount, only if stated")
     tax_included_in_unit_price: Optional[bool] = None
+    tax_status: Optional[TaxStatus] = Field(
+        default=None,
+        description="charged: tax is on top; included: price already contains tax; exempt: vendor says no tax "
+        "applies; not_stated: the reply does not mention tax",
+    )
     shipping_cost: Optional[float] = Field(default=None, description="Total shipping/freight for the whole order")
-    quoted_quantity: Optional[int] = None
+    shipping_status: Optional[ShippingStatus] = Field(
+        default=None,
+        description="charged: an amount is given; included: vendor explicitly says free or included; "
+        "not_stated: the reply does not mention shipping",
+    )
+    subtotal: Optional[float] = Field(default=None, description="Vendor-stated goods total before tax and shipping")
+    quoted_quantity: Optional[int] = Field(default=None, description="Quantity this price is for, only if stated")
+    incoterms: Optional[str] = Field(default=None, description="Incoterm if stated, e.g. EXW, FOB, CIF, DDP")
     total_landed_cost: Optional[float] = Field(default=None, description="Vendor-stated grand total if present")
-    lead_time_days: Optional[int] = None
+    lead_time_days: Optional[int] = Field(default=None, description="Only when the vendor states it in days")
+    lead_time_value: Optional[float] = Field(default=None, description="The number as written, e.g. 3 for '3 weeks'")
+    lead_time_unit: Optional[LeadTimeUnit] = None
+    delivery_date: Optional[str] = Field(default=None, description="YYYY-MM-DD, only if a calendar date is stated")
     warranty_terms: Optional[str] = None
     payment_terms: Optional[str] = None
     specs_matched: bool = Field(description="True only if the offer meets every required spec")
@@ -149,6 +190,15 @@ class QuoteExtraction(BaseModel):
     vendor_questions: list[str] = Field(default_factory=list, description="Questions the vendor asked the buyer")
     notes: list[str] = Field(default_factory=list)
     confidence_score: float = Field(ge=0.0, le=1.0)
+
+    @field_validator(
+        "unit_price", "subtotal", "tax_rate_percent", "tax_amount", "shipping_cost", "total_landed_cost",
+        "lead_time_value", mode="before",
+    )
+    @classmethod
+    def _numeric(cls, v):
+        """Accept '₹52,000' as a number; anything that isn't one finite number becomes None, not an error."""
+        return to_number(v)
 
 
 class ExceptionItem(BaseModel):

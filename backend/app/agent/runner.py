@@ -3,20 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import defaultdict
 from typing import Any, Optional
 
 from langgraph.types import Command
+from sqlalchemy import select
 
 from app.agent.common import set_status
-from app.agent.graph import compile_graph
-from app.db.session import get_checkpointer
+from app.agent.graph import compile_graph, unprocessed_inbound_ids
+from app.agent.late_replies import ingest_outside_graph
+from app.agent.run_lock import RFQBusy, exclusive, is_locked
+from app.db.models import RFQ
+from app.db.session import get_checkpointer, session_scope
 from app.services import alert_service
 
 log = logging.getLogger(__name__)
 
 _graph = None
-_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _tasks: set[asyncio.Task] = set()
 
 
@@ -31,16 +33,24 @@ def config_for(rfq_id: str) -> dict:
     return {"configurable": {"thread_id": rfq_id}, "recursion_limit": 100}
 
 
-async def _drive(rfq_id: str, payload: Any) -> None:
-    async with _locks[rfq_id]:
-        try:
+async def _drive(rfq_id: str, payload: Any, expect: Optional[str] = None) -> None:
+    """Run the graph. With `expect`, do nothing unless it is still paused at that node.
+
+    The check happens while holding the RFQ, so a duplicate click or an overlapping poll can't push its
+    resume value into whichever checkpoint the thread has reached since.
+    """
+    try:
+        async with exclusive(rfq_id):
+            if expect is not None and (at := await paused_at(rfq_id)) != expect:
+                log.info("Skipped a stale resume of %s: expected %s, now at %s", rfq_id, expect, at)
+                return
             await get_graph().ainvoke(payload, config_for(rfq_id))
-        except Exception as exc:
-            log.exception("Graph run failed for %s", rfq_id)
-            await set_status(rfq_id, "FAILED", error=str(exc)[:2000])
-            await alert_service.emit(
-                f"Pipeline error: {exc}", rfq_id=rfq_id, level="critical", kind="pipeline_error"
-            )
+    except Exception as exc:
+        log.exception("Graph run failed for %s", rfq_id)
+        await set_status(rfq_id, "FAILED", error=str(exc)[:2000])
+        await alert_service.emit(
+            f"Pipeline error: {exc}", rfq_id=rfq_id, level="critical", kind="pipeline_error"
+        )
 
 
 def _spawn(coro) -> asyncio.Task:
@@ -56,11 +66,12 @@ def start(rfq_id: str, initial_state: dict) -> asyncio.Task:
 
 def resume_after_vendor_approval(rfq_id: str) -> asyncio.Task:
     """Checkpoint 1 uses interrupt_before, so continuing is invoke(None)."""
-    return _spawn(_drive(rfq_id, None))
+    return _spawn(_drive(rfq_id, None, expect="draft_and_send_rfqs"))
 
 
-def resume(rfq_id: str, value: Any) -> asyncio.Task:
-    return _spawn(_drive(rfq_id, Command(resume=value)))
+def resume_after_review(rfq_id: str, decisions: list[dict]) -> asyncio.Task:
+    """Checkpoint 2."""
+    return _spawn(_drive(rfq_id, Command(resume={"decisions": decisions}), expect="exception_review"))
 
 
 async def snapshot(rfq_id: str):
@@ -75,23 +86,70 @@ async def paused_at(rfq_id: str) -> Optional[str]:
     return snap.next[0]
 
 
-async def update_state(rfq_id: str, values: dict, as_node: Optional[str] = None) -> None:
-    async with _locks[rfq_id]:
-        await get_graph().aupdate_state(config_for(rfq_id), values, as_node=as_node)
+async def update_state(rfq_id: str, values: dict, *, expect: str) -> None:
+    """Write to a paused thread. Raises RFQBusy if it is running or no longer paused at `expect`."""
+    async with exclusive(rfq_id, wait_seconds=10):
+        if await paused_at(rfq_id) != expect:
+            raise RFQBusy(rfq_id)
+        await get_graph().aupdate_state(config_for(rfq_id), values)
 
 
 def is_busy(rfq_id: str) -> bool:
-    return _locks[rfq_id].locked()
+    return is_locked(rfq_id)
 
 
-async def wake_if_waiting(rfq_id: str) -> bool:
-    """Called by the Gmail listener: resume only if the thread is parked in await_quotes."""
-    if is_busy(rfq_id):
-        return False  # the running step will pick up the reply from the DB
-    if await paused_at(rfq_id) == "await_quotes":
-        resume(rfq_id, {"wake": "new_reply"})
-        return True
-    return False
+# Nodes a crash or restart can leave a thread stopped at. All of them are safe to run again.
+REPLY_NODES = {"polymorphic_quote_parser", "evaluate_quotes", "send_followups", "finalize"}
+
+
+async def _process_replies(rfq_id: str) -> None:
+    try:
+        async with exclusive(rfq_id, wait_seconds=0):
+            ids = await unprocessed_inbound_ids(rfq_id)
+            async with session_scope() as s:
+                rfq = await s.get(RFQ, rfq_id)
+                closed = rfq is None or rfq.status == "COMPLETED"
+            if not ids or rfq is None:
+                return
+            at = await paused_at(rfq_id)
+            if closed or at == "exception_review":
+                await ingest_outside_graph(rfq_id, ids)
+                return
+        if at == "await_quotes":
+            await _drive(rfq_id, Command(resume={"wake": "new_reply"}), expect="await_quotes")
+        elif at in REPLY_NODES:
+            await _drive(rfq_id, None, expect=at)
+    except RFQBusy:
+        pass  # the replies stay unprocessed in the database, so the next poll tries again
+    except Exception:
+        log.exception("Could not process replies for %s", rfq_id)
+
+
+def process_replies(rfq_id: str) -> Optional[asyncio.Task]:
+    """Called by the Gmail listener for every RFQ that has unprocessed replies."""
+    return None if is_busy(rfq_id) else _spawn(_process_replies(rfq_id))
+
+
+async def recover_interrupted_runs() -> int:
+    """At startup: continue runs that a crash or restart stopped while handling replies."""
+    async with session_scope() as s:
+        rows = await s.execute(
+            select(RFQ.id, RFQ.status).where(RFQ.status.in_(("SENDING", "AWAITING_QUOTES", "EXCEPTION_REVIEW")))
+        )
+        candidates = rows.all()
+    resumed = 0
+    for rfq_id, status in candidates:
+        try:
+            at = await paused_at(rfq_id)
+        except Exception as exc:
+            log.warning("Could not read the state of %s: %s", rfq_id, exc)
+            continue
+        # SENDING is only set after the buyer approved, and each vendor's send is claimed once, so that is safe too.
+        if at in REPLY_NODES or (status == "SENDING" and at == "draft_and_send_rfqs"):
+            log.info("Resuming %s, interrupted at %s", rfq_id, at)
+            _spawn(_drive(rfq_id, None, expect=at))
+            resumed += 1
+    return resumed
 
 
 async def shutdown() -> None:

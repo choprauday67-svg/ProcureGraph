@@ -8,6 +8,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.services.costing import FxTable
+
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 GMAIL_SCOPES = [
@@ -48,6 +50,11 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:5173"
     frontend_dist: str = ""  # path to the built frontend (frontend/dist); set in production only
     gmail_poll_seconds: int = 30
+
+    # Exchange rates used to compare quotes in different currencies: 1 unit = N of the reference currency.
+    # Empty means foreign-currency quotes are flagged and left out of the ranking, never compared raw.
+    fx_reference_currency: str = "INR"
+    fx_rates: str = ""  # e.g. "USD=83.2,EUR=90.5"
     log_level: str = "INFO"
 
     # ---- derived DSNs -------------------------------------------------
@@ -84,6 +91,10 @@ class Settings(BaseSettings):
     @property
     def sandbox_allowlist(self) -> set[str]:
         return {e.strip().lower() for e in self.sandbox_allowed_recipients.split(",") if e.strip()}
+
+    @property
+    def fx(self) -> FxTable:
+        return FxTable.parse(self.fx_reference_currency, self.fx_rates)
 
     @property
     def cookie_secure(self) -> bool:
