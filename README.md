@@ -132,6 +132,7 @@ All settings live in `backend/.env` (template: `.env.example`).
 | `FRONTEND_URL` | Where users open the app; an `https://` value makes the cookie Secure |
 | `FRONTEND_DIST` | Production only: built frontend folder served by the API (set by the Dockerfile) |
 | `SANDBOX_ONLY`, `SANDBOX_ALLOWED_RECIPIENTS` | Live-send lock and extra test inboxes (keep the list empty on a shared server) |
+| `FX_REFERENCE_CURRENCY`, `FX_RATES` | Rates for comparing currencies, e.g. `USD=83.2,EUR=90.5`. Empty: foreign-currency quotes are flagged and not ranked |
 | `GMAIL_POLL_SECONDS` | How often each connected mailbox is checked for replies |
 
 ## 4. Tests
@@ -145,6 +146,17 @@ cd backend
 cd frontend
 npx tsc -b
 npm run build
+```
+
+The database tests (locks, quote versions, duplicate messages, the real graph) are skipped unless they get a
+throwaway local Postgres. They empty its tables, so they refuse any host but localhost:
+
+```powershell
+docker run -d --name pg-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=procuregraph_test -p 127.0.0.1:55432:5432 postgres:17
+```
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://postgres:test@127.0.0.1:55432/procuregraph_test"; .venv\Scripts\python -m pytest -q
 ```
 
 The backend suite covers parsing (every format), sanitizing, landed-cost maths, evaluator rules, idempotent
@@ -184,8 +196,7 @@ registered in Google, but everything else can be checked.
 The container runs `alembic upgrade head` on every start, so schema changes apply on deploy.
 Check <https://your-service/api/health> afterwards: `status` should be `ok` and every `config` flag `true`.
 
-Run **one instance only** (the blueprint does). Sign-in state, the per-request locks and the live alert
-fan-out are kept in process memory; see [Known limitations](#known-limitations).
+Run **one instance only** (the blueprint does). Sign-in state and the live alert fan-out are kept in process memory; see [Known limitations](#known-limitations).
 
 **Opening it to anyone with a Google account.** `gmail.readonly` and `gmail.modify` are *restricted* scopes.
 Before strangers can sign in without being listed as test users, Google must verify the app. That
@@ -205,16 +216,31 @@ includes a third-party security assessment (CASA). Until then the app works for 
 
 ## Security notes
 
-- Vendor emails and attachments are untrusted. They are sanitized, wrapped in `<untrusted_vendor_payload>` tags, sent to an LLM with no tools bound, and graph routing is decided by code over typed fields only.
+- Vendor emails and attachments are untrusted. They are sanitized, wrapped in `<untrusted_vendor_content>` tags, sent to an LLM with no tools bound, and graph routing is decided by code over typed fields only.
+- The LLM only copies facts out of a reply. Totals, currency conversion, budget and date checks, and ranking are plain Python in `app/services/costing.py`. Extracted numbers that don't appear in the reply, and text aimed at an AI system, send the quote to human review.
 - Gmail access/refresh tokens are Fernet-encrypted at rest.
 - `UNIQUE(rfq_id, vendor_id)` on `sent_threads` is claimed *before* `messages.send`, so retries never double-send.
 - Every inbound message, detected format, extracted quote JSON and human approval is written to the audit tables.
+
+## How replies become quotes
+
+- **Matching**: Gmail thread, then `In-Reply-To`/`References`, then the RFQ tag plus the sender's address or company
+  domain. An unknown sender who quotes the tag in the subject is shown but never ranked. Bounces and
+  out-of-office replies raise an alert and are not treated as quotes.
+- **Once only**: a Gmail message is stored once per mailbox (unique constraint). A message that can't be fetched is
+  retried for about 5 hours, then raises an alert.
+- **Versions**: a revised quote is stored as the next version and becomes the only `is_latest` one, including after the
+  request is closed. Older, unreadable or empty replies never replace a good quote.
+- **Landed cost**: goods + tax + shipping, only when each was stated. "Included" and "exempt" count as zero; silence
+  doesn't, and such quotes are flagged and left out of the ranking.
+- **One run at a time**: a lease in Postgres stops two processes running the same request, and runs interrupted by a
+  restart continue at startup.
 
 ## Known limitations
 
 - **Google verification.** Restricted Gmail scopes mean only listed test users (max 100) can sign in until
   Google verifies the app, and test users' access expires after 7 days.
-- **Single instance.** OAuth sign-in state, per-RFQ locks and SSE alert fan-out live in memory. Scaling to
+- **Single instance.** OAuth sign-in state and SSE alert fan-out live in memory. Scaling to
   several instances would need them moved to Postgres or Redis.
 - **Plans are display only.** The Free and Pro plans on the landing page (`frontend/src/config/pricing.ts`)
   aren't enforced and there is no billing yet.

@@ -75,6 +75,18 @@ export interface NormalizedQuote {
   anomalies_or_notes: string[];
   confidence_score: number;
   created_at: string;
+  // Versioning and ranking are computed by the server (services/costing.py)
+  version: number;
+  is_latest: boolean;
+  rank: number | null;
+  is_best: boolean;
+  not_comparable_reason: string | null;
+  base_currency: string;
+  total_in_base_currency: number | null;
+  // Absent on quotes stored before these fields existed
+  tax_status?: "charged" | "included" | "exempt" | "not_stated";
+  shipping_status?: "charged" | "included" | "not_stated";
+  incoterms?: string | null;
 }
 
 export interface FollowUp {

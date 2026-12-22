@@ -11,13 +11,15 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import runner
-from app.agent.nodes.evaluator import ANSWER_PLACEHOLDER, best_quote, best_summary
+from app.agent.run_lock import exclusive
+from app.agent.nodes.evaluator import ANSWER_PLACEHOLDER, best_quote, best_summary, quote_dict
 from app.agent.nodes.outreach import build_rfq_draft
 from app.api.deps import current_user, require_rfq_owner
 from app.config import get_settings
 from app.db.models import RFQ, FollowUp, InboundMessage, Quote, SentThread, Vendor
 from app.db.session import get_checkpointer, get_session
 from app.services import alert_service, gmail_service
+from app.services.costing import rank_quotes
 from app.services.search_service import registered_domain
 
 router = APIRouter(prefix="/api/rfqs", tags=["rfqs"], dependencies=[Depends(require_rfq_owner)])
@@ -174,10 +176,11 @@ async def get_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
              "status": t.status, "gmail_thread_id": t.gmail_thread_id, "sent_at": _iso(t.sent_at), "error": t.error}
             for t in threads
         ],
-        "quotes": [
-            {**(q.normalized or {}), "quote_id": q.id, "inbound_message_id": q.inbound_message_id, "created_at": _iso(q.created_at)}
-            for q in quotes
-        ],
+        # Every version, oldest first. Totals, rank and is_best are computed here, never in the browser.
+        "quotes": rank_quotes(
+            [{**quote_dict(q), "created_at": _iso(q.created_at)} for q in quotes],
+            (rfq.rfq_spec or {}).get("currency"), get_settings().fx,
+        ),
         "follow_ups": [
             {"followup_id": f.id, "vendor_id": f.vendor_id, "quote_id": f.quote_id, "reasons": f.reasons,
              "subject": f.draft_subject, "body": f.draft_body, "status": f.status,
@@ -187,7 +190,8 @@ async def get_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
         "inbound_messages": [
             {"id": m.id, "vendor_id": m.vendor_id, "from": m.from_addr, "subject": m.subject,
              "received_at": _iso(m.received_at), "detected_format": m.detected_format,
-             "attachments": m.attachments_meta, "processed": m.processed}
+             "attachments": m.attachments_meta, "processed": m.processed, "kind": m.kind,
+             "match_method": m.match_method}
             for m in inbound
         ],
     }
@@ -288,14 +292,18 @@ async def approve_vendors(
         data={"vendor_ids": body.vendor_ids, "sandbox": rfq.sandbox_redirect_email, "approved_at": now.isoformat(),
               "edited_drafts": list(body.drafts)},
     )
-    await runner.update_state(
-        rfq_id,
-        {
-            "approved_vendor_ids": body.vendor_ids,
-            "sandbox_redirect_email": rfq.sandbox_redirect_email,
-            "email_drafts": {vid: d.model_dump() for vid, d in body.drafts.items()},
-        },
-    )
+    try:
+        await runner.update_state(
+            rfq_id,
+            {
+                "approved_vendor_ids": body.vendor_ids,
+                "sandbox_redirect_email": rfq.sandbox_redirect_email,
+                "email_drafts": {vid: d.model_dump() for vid, d in body.drafts.items()},
+            },
+            expect="draft_and_send_rfqs",
+        )
+    except runner.RFQBusy as exc:
+        raise HTTPException(409, "These vendors were already approved, or the RFQ is still running") from exc
     runner.resume_after_vendor_approval(rfq_id)
     return {"ok": True, "approved": len(vendors), "sandbox_redirect_email": rfq.sandbox_redirect_email}
 
@@ -316,17 +324,19 @@ async def resolve_exceptions(rfq_id: str, body: ResolveExceptions, s: AsyncSessi
         "exceptions_resolved", rfq_id=rfq_id, actor="human",
         data={"decisions": [d.model_dump() for d in body.decisions], "at": datetime.now(timezone.utc).isoformat()},
     )
-    runner.resume(rfq_id, {"decisions": [d.model_dump() for d in body.decisions]})
+    runner.resume_after_review(rfq_id, [d.model_dump() for d in body.decisions])
     return {"ok": True}
 
 
 @router.post("/{rfq_id}/complete")
 async def complete(rfq_id: str, s: AsyncSession = Depends(get_session)):
     rfq = await _get_rfq(s, rfq_id)
-    if runner.is_busy(rfq_id):
-        raise HTTPException(409, "RFQ is running; try again shortly")
-    rfq.status = "COMPLETED"
-    await s.commit()
+    try:
+        async with exclusive(rfq_id, wait_seconds=0):
+            rfq.status = "COMPLETED"
+            await s.commit()
+    except runner.RFQBusy as exc:
+        raise HTTPException(409, "RFQ is running; try again shortly") from exc
     best = await best_quote(rfq_id)
     await alert_service.audit("rfq_closed_manually", rfq_id=rfq_id, actor="human",
                               data={"best_quote_id": best.get("quote_id") if best else None})
@@ -338,10 +348,12 @@ async def complete(rfq_id: str, s: AsyncSession = Depends(get_session)):
 @router.delete("/{rfq_id}")
 async def delete_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
     await _get_rfq(s, rfq_id)
-    if runner.is_busy(rfq_id):
-        raise HTTPException(409, "RFQ is running; try again shortly")
-    await s.execute(delete(RFQ).where(RFQ.id == rfq_id))
-    await s.commit()
+    try:
+        async with exclusive(rfq_id, wait_seconds=0):
+            await s.execute(delete(RFQ).where(RFQ.id == rfq_id))
+            await s.commit()
+    except runner.RFQBusy as exc:
+        raise HTTPException(409, "RFQ is running; try again shortly") from exc
     try:
         await get_checkpointer().adelete_thread(rfq_id)
     except Exception:

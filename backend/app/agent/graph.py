@@ -5,6 +5,7 @@ START → parse_requirements ─┬─(needs clarification)→ END
    ══ Checkpoint 1: interrupt_before draft_and_send_rfqs ══
    → draft_and_send_rfqs → await_quotes (interrupt until the Gmail listener resumes)
    → polymorphic_quote_parser → evaluate_quotes ─┬→ exception_review (Checkpoint 2) → send_followups ─┬→ await_quotes
+                                                 │                                                  ├→ evaluate_quotes (revisions received meanwhile)
                                                  ├→ await_quotes                                    └→ finalize
                                                  └→ finalize → END
 """
@@ -37,7 +38,7 @@ async def unprocessed_inbound_ids(rfq_id: str) -> list[str]:
         rows = await s.execute(
             select(InboundMessage.id)
             .where(InboundMessage.rfq_id == rfq_id, InboundMessage.processed.is_(False))
-            .order_by(InboundMessage.created_at)
+            .order_by(InboundMessage.received_at.asc().nulls_last(), InboundMessage.created_at)
         )
         return list(rows.scalars())
 
@@ -77,7 +78,8 @@ def build_graph() -> StateGraph:
         {"exception_review": "exception_review", "await_quotes": "await_quotes", "finalize": "finalize"},
     )
     g.add_edge("exception_review", "send_followups")
-    g.add_conditional_edges("send_followups", route_after_followups, {"await_quotes": "await_quotes", "finalize": "finalize"})
+    g.add_conditional_edges("send_followups", route_after_followups, {
+        "evaluate_quotes": "evaluate_quotes", "await_quotes": "await_quotes", "finalize": "finalize"})
     g.add_edge("finalize", END)
     return g
 
