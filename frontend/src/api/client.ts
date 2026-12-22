@@ -224,6 +224,7 @@ export const api = {
   createRfq: (prompt: string, sandbox_redirect_email: string | null) =>
     post<RFQSummary>("/api/rfqs", { prompt, sandbox_redirect_email }),
   deleteRfq: (id: string) => req<{ ok: true }>(`/api/rfqs/${id}`, { method: "DELETE" }),
+  retryRfq: (id: string) => post<{ ok: true }>(`/api/rfqs/${id}/retry`),
   completeRfq: (id: string) => post<{ ok: true }>(`/api/rfqs/${id}/complete`),
 
   patchVendor: (rfqId: string, vendorId: string, body: { contact_email?: string; name?: string }) =>

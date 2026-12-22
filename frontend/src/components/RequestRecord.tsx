@@ -14,6 +14,7 @@ const EVENT_LABEL: Record<string, string> = {
   quote_parsed: "Quote parsed",
   exceptions_resolved: "Review decided",
   followup_approved: "Follow-up approved",
+  run_retried: "Run retried",
   rfq_closed_manually: "Request closed",
 };
 

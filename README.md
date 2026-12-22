@@ -130,7 +130,7 @@ All settings live in `backend/.env` (template: `.env.example`).
 | `DATABASE_URL` | Postgres connection string (`sslmode=require` for Neon) |
 | `ENCRYPTION_KEY` | Fernet key that encrypts Gmail tokens at rest. Changing it invalidates stored tokens |
 | `SESSION_SECRET` | Signs the sign-in cookie. Required (long, random) when served over HTTPS |
-| `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` | LLM access and model choice |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL` | LLM access and model choice. The fallback is used when the main model is overloaded; choose a fast one |
 | `TAVILY_API_KEY`, `MAX_VENDORS` | Vendor search and how many vendors to shortlist |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Google sign-in / Gmail OAuth client |
 | `FRONTEND_URL` | Where users open the app; an `https://` value makes the cookie Secure |
@@ -252,6 +252,8 @@ includes a third-party security assessment (CASA). Until then the app works for 
   request is closed. Older, unreadable or empty replies never replace a good quote.
 - **Landed cost**: goods + tax + shipping, only when each was stated. "Included" and "exempt" count as zero; silence
   doesn't, and such quotes are flagged and left out of the ranking.
+- **When Gemini is overloaded**: each AI step tries the main and the fallback model, up to four times with growing waits. If
+  it still fails the request stops, and **Retry** continues from that step.
 - **One run at a time**: a lease in Postgres stops two processes running the same request, and runs interrupted by a
   restart continue at startup.
 
