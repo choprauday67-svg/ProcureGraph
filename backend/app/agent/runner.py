@@ -57,7 +57,7 @@ async def _drive(rfq_id: str, payload: Any, expect: Optional[str] = None) -> Non
         log.exception("Graph run failed for %s", rfq_id)
         await set_status(rfq_id, "FAILED", error=str(exc)[:2000])
         await alert_service.emit(
-            f"Pipeline error: {exc}", rfq_id=rfq_id, level="critical", kind="pipeline_error"
+            f"The run stopped. {exc}", rfq_id=rfq_id, level="critical", kind="pipeline_error"
         )
 
 
@@ -80,6 +80,40 @@ def resume_after_vendor_approval(rfq_id: str) -> asyncio.Task:
 def resume_after_review(rfq_id: str, decisions: list[dict]) -> asyncio.Task:
     """Checkpoint 2."""
     return _spawn(_drive(rfq_id, Command(resume={"decisions": decisions}), expect="exception_review"))
+
+
+def initial_state(rfq: RFQ) -> dict:
+    return {
+        "rfq_id": rfq.id, "user_id": rfq.user_id, "raw_prompt": rfq.raw_prompt,
+        "sandbox_redirect_email": rfq.sandbox_redirect_email, "rfq_spec": {}, "discovered_vendors": [],
+        "approved_vendor_ids": [], "email_drafts": {}, "sent_threads": {}, "inbound_replies": [],
+        "normalized_quotes": [], "alerts": [], "exception_queue": [], "status": "INTAKE",
+        "pending_inbound_ids": [], "approved_followups": [], "evaluated_quote_ids": [],
+    }
+
+
+# What the request is doing while the step it failed at runs again. Later steps all handle replies.
+_RETRY_STATUS = {"parse_requirements": "INTAKE", "discover_vendors": "DISCOVERING", "draft_and_send_rfqs": "SENDING",
+                 "exception_review": "EXCEPTION_REVIEW"}
+
+
+async def retry_failed(rfq_id: str) -> bool:
+    """Continue a failed run from the step that failed. False if it isn't failed (any more).
+
+    Every step is safe to repeat. A run only fails at the sending step after the buyer approved it, and each vendor's
+    email is claimed once, so nothing is sent twice or without approval.
+    """
+    async with exclusive(rfq_id, wait_seconds=0):
+        async with session_scope() as s:
+            rfq = await s.get(RFQ, rfq_id)
+            if rfq is None or rfq.status != "FAILED":
+                return False
+            at = await paused_at(rfq_id)
+            fresh = at is None or at == "__start__"
+            rfq.status, rfq.error = "INTAKE" if fresh else _RETRY_STATUS.get(at, "AWAITING_QUOTES"), None
+            state = initial_state(rfq)
+    _spawn(_drive(rfq_id, state) if fresh else _drive(rfq_id, None, expect=at))
+    return True
 
 
 async def snapshot(rfq_id: str):

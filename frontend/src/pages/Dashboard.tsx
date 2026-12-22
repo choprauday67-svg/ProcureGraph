@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { navigate } from "@/lib/router";
 import { AnimatePresence, motion } from "motion/react";
-import { AlertTriangle, Loader2, Menu, PanelRightOpen, Plus, Trash2, X } from "lucide-react";
-import { api, type GmailStatus, type Health, type RFQDetail, type RFQSummary } from "../api/client";
+import { AlertTriangle, Loader2, Menu, PanelRightOpen, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { ApiError, api, type GmailStatus, type Health, type RFQDetail, type RFQSummary } from "../api/client";
 import { AlertFeed } from "../components/AlertFeed";
 import { DemoBanner, SimulateReply } from "../components/DemoControls";
 import { ExceptionReviewPanel } from "../components/ExceptionReviewPanel";
@@ -67,6 +67,37 @@ function SpecStrip({ rfq }: { rfq: RFQDetail }) {
   );
 }
 
+function StoppedRun({ rfq, refresh }: { rfq: RFQDetail; refresh: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const retry = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.retryRfq(rfq.id);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Couldn't retry. Please try again.");
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+  return (
+    <Panel title="This run stopped">
+      <div className="flex flex-wrap items-center gap-4 px-4 py-4">
+        <div className="min-w-0 flex-1 basis-80 text-sm">
+          <p className="break-words text-rose">{rfq.error || "Unknown error"}</p>
+          <p className="mt-1 text-ink-muted">Retry continues from the step that stopped. No email is sent twice.</p>
+          {error && <p role="alert" className="mt-1 text-rose">{error}</p>}
+        </div>
+        <Button variant="primary" onClick={retry} loading={busy}>
+          {!busy && <RotateCcw className="size-4" aria-hidden />} Retry
+        </Button>
+      </div>
+    </Panel>
+  );
+}
+
 function Workspace({ rfq, refresh, sandboxLocked, demo }: { rfq: RFQDetail; refresh: () => void; sandboxLocked: boolean; demo: boolean }) {
   // New drafts can replace the old ones without the panel closing in between, so its form state is tied to them.
   const draftIds = rfq.follow_ups.filter((f) => f.status === "DRAFT").map((f) => f.followup_id).join();
@@ -84,9 +115,7 @@ function Workspace({ rfq, refresh, sandboxLocked, demo }: { rfq: RFQDetail; refr
         </Panel>
       )}
       {rfq.status === "FAILED" && (
-        <Panel title="This run stopped">
-          <p className="px-4 py-4 text-sm text-rose">{rfq.error ?? "Unknown error"}</p>
-        </Panel>
+        <StoppedRun key={rfq.id} rfq={rfq} refresh={refresh} />
       )}
       {working && (
         <div className="pg-card flex items-center gap-3 px-5 py-3.5 text-sm">

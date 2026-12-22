@@ -145,16 +145,7 @@ async def create_rfq(body: CreateRFQ, s: AsyncSession = Depends(get_session), us
     await s.commit()
     await alert_service.audit("rfq_created", rfq_id=rfq_id, actor="human",
                               data={"prompt": rfq.raw_prompt, "sandbox": rfq.sandbox_redirect_email})
-    runner.start(
-        rfq_id,
-        {
-            "rfq_id": rfq_id, "user_id": user, "raw_prompt": rfq.raw_prompt,
-            "sandbox_redirect_email": rfq.sandbox_redirect_email, "rfq_spec": {}, "discovered_vendors": [],
-            "approved_vendor_ids": [], "email_drafts": {}, "sent_threads": {}, "inbound_replies": [],
-            "normalized_quotes": [], "alerts": [], "exception_queue": [], "status": "INTAKE",
-            "pending_inbound_ids": [], "approved_followups": [], "evaluated_quote_ids": [],
-        },
-    )
+    runner.start(rfq_id, runner.initial_state(rfq))
     return rfq_summary(rfq)
 
 
@@ -350,6 +341,19 @@ async def resolve_exceptions(rfq_id: str, body: ResolveExceptions, s: AsyncSessi
         data={"decisions": [d.model_dump() for d in body.decisions], "at": datetime.now(timezone.utc).isoformat()},
     )
     runner.resume_after_review(rfq_id, [d.model_dump() for d in body.decisions])
+    return {"ok": True}
+
+
+@router.post("/{rfq_id}/retry", dependencies=[Depends(live_only)])
+async def retry(rfq_id: str):
+    """Continue a failed run from the step that failed."""
+    try:
+        started = await runner.retry_failed(rfq_id)
+    except runner.RFQBusy as exc:
+        raise HTTPException(409, "RFQ is running; try again shortly") from exc
+    if not started:
+        raise HTTPException(409, "This request isn't stopped, so there is nothing to retry")
+    await alert_service.audit("run_retried", rfq_id=rfq_id, actor="human")
     return {"ok": True}
 
 
