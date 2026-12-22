@@ -5,13 +5,16 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
+from app import demo
+from app.api.demo import everyone, per_visitor
 from app.api.deps import SESSION_KEY, current_user, session_user
 from app.config import get_settings
 from app.db.models import User
 from app.db.session import session_scope
+from app.demo import workspace
 from app.services import alert_service, gmail_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -58,12 +61,27 @@ async def callback(request: Request, code: str | None = None, state: str | None 
     return RedirectResponse(f"{front}/start?gmail=connected")
 
 
+@router.post("/demo")
+async def start_demo(request: Request, background: BackgroundTasks):
+    """Sign a guest in to a private sample workspace. No Google account, and no outside service is called."""
+    if not get_settings().demo_enabled:
+        raise HTTPException(404, "The demo is turned off")
+    per_visitor.check(request.client.host if request.client else "unknown")
+    everyone.check("all")
+    user, rfq_id = await workspace.open_workspace(session_user(request))
+    request.session.clear()
+    request.session[SESSION_KEY] = user
+    background.add_task(workspace.purge_workspaces)
+    return {"email": demo.DEMO_EMAIL, "demo": True, "rfq_id": rfq_id}
+
+
 @router.get("/me")
 async def me(user: str = Depends(current_user)):
     async with session_scope() as s:
         row = await s.get(User, user)
     return {
-        "email": user,
+        "email": demo.DEMO_EMAIL if demo.is_demo(user) else user,
+        "demo": demo.is_demo(user),
         "plan": row.plan if row else "free",
         "gmail": await gmail_service.connection_status(user),
     }

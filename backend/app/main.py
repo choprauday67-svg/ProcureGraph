@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.agent import runner
-from app.api import alerts, auth, rfqs
+from app.api import alerts, auth, demo, rfqs
 from app.api.deps import session_user
 from app.config import get_settings
 from app.db.session import close_db, open_checkpointer, ping_db
@@ -73,6 +73,7 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(rfqs.router)
 app.include_router(alerts.router)
+app.include_router(demo.router)
 
 
 @app.get("/api/health")
@@ -97,6 +98,7 @@ async def health(request: Request):
             "google_oauth": s.gmail_configured,
             "encryption": bool(s.encryption_key),
             "sandbox_only": s.sandbox_only,
+            "demo": s.demo_enabled,
         },
     }
 

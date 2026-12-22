@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 
+from app import demo
 from app.db.models import RFQ, User
 from app.db.session import session_scope
 
@@ -24,7 +25,14 @@ async def current_user(request: Request) -> str:
         if await s.get(User, email) is None:  # account removed: drop the stale cookie
             request.session.clear()
             raise HTTPException(401, "Sign in to continue")
+    demo.enter(email)  # this request, and any run it starts, can't reach outside services for a demo user
     return email
+
+
+async def live_only(user: str = Depends(current_user)) -> None:
+    """For actions that need real vendors, mail or AI calls."""
+    if demo.is_demo(user):
+        raise HTTPException(403, "This is the demo workspace. Sign in with Google to run your own request.")
 
 
 async def require_rfq_owner(request: Request, user: str = Depends(current_user)) -> None:

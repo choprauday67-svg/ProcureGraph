@@ -3,20 +3,13 @@ import { ArrowLeft, ArrowRight, Check, Inbox, Loader2, Mail, Send, ShieldCheck }
 import { api, type Health } from "@/api/client";
 import { RFQIntakeForm } from "@/components/RFQIntakeForm";
 import { BrandLink, FlipLabel, HeroFloor } from "@/components/ui/procure-hero";
+import { GoogleG } from "@/components/ui/google-g";
+import { TryDemoButton } from "@/components/TryDemoButton";
 import { inputCls } from "@/components/ui/primitives";
 import { navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
 
 const STEPS = ["Your email", "Your requirement", "Approve vendors", "Compare quotes"];
-
-const GoogleG = () => (
-  <svg viewBox="0 0 48 48" className="size-5" aria-hidden>
-    <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z" />
-    <path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
-    <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
-    <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z" />
-  </svg>
-);
 
 function Steps({ current }: { current: number }) {
   return (
@@ -170,7 +163,18 @@ export default function Onboarding() {
                   Sign in with the Google account you buy from. RFQs go out from it, and vendors reply straight to it.
                 </p>
               </div>
-              <EmailStep health={health} error={error} />
+              <div className="max-w-xl">
+                <EmailStep health={health} error={error} />
+                {health?.config.demo !== false && (
+                  <div className="mt-6 text-center">
+                    <p className="flex items-center gap-4 text-[13px] text-pg-grey before:h-px before:flex-1 before:bg-pg-line after:h-px after:flex-1 after:bg-pg-line">
+                      or look around first
+                    </p>
+                    <TryDemoButton className="mt-4 w-full" errorClassName="mt-3" />
+                    <p className="mt-3 text-[12.5px] text-pg-grey">Sample data, no account and no access to your email.</p>
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <div className="pg-rise mt-10 grid gap-10 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1fr)] lg:gap-16">

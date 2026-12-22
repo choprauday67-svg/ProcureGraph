@@ -24,14 +24,20 @@ async def ingest_outside_graph(rfq_id: str, inbound_ids: list[str]) -> None:
         if not q:
             continue
         message, level = quote_alert(q)
-        if closed:
-            reasons, _ = assess_quote(q, spec)
+        reasons, _ = assess_quote(q, spec) if q.get("sender_verified") else ([], "")
+        if not q.get("sender_verified"):
+            message += ". The sender isn't one of your approved vendors, so it isn't ranked."
+            level = "critical"
+        elif closed:
             message += ". It arrived after this request was closed." + best_summary(await best_quote(rfq_id))
             if reasons:
                 message += " Check: " + "; ".join(reasons) + "."
             level = "warning"
         else:
-            message += ". Finish the open review to have it evaluated."
+            if reasons:
+                message += ". Check: " + "; ".join(reasons)
+                level = "warning"
+            message += ". Finish the open review to act on it."
         await alert_service.emit(message, rfq_id=rfq_id, level=level, kind="quote_parsed",
                                  payload={"quote_id": q["quote_id"], "version": q["version"]})
     alert_service.notify_rfq_changed(rfq_id)

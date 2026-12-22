@@ -1,7 +1,6 @@
 """RFQ lifecycle routes, including both human-in-the-loop checkpoints."""
 from __future__ import annotations
 
-import secrets
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -11,12 +10,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import runner
+from app.agent.common import new_rfq_id
 from app.agent.run_lock import exclusive
 from app.agent.nodes.evaluator import ANSWER_PLACEHOLDER, best_quote, best_summary, quote_dict
 from app.agent.nodes.outreach import build_rfq_draft
-from app.api.deps import current_user, require_rfq_owner
+from app.api.deps import current_user, live_only, require_rfq_owner
 from app.config import get_settings
-from app.db.models import RFQ, FollowUp, InboundMessage, Quote, SentThread, Vendor
+from app.db.models import RFQ, AuditEvent, FollowUp, InboundMessage, Quote, SentThread, Vendor
 from app.db.session import get_checkpointer, get_session
 from app.services import alert_service, gmail_service
 from app.services.costing import rank_quotes
@@ -63,12 +63,12 @@ class PreviewDrafts(BaseModel):
 class FollowUpDecision(BaseModel):
     followup_id: str
     action: str = Field(pattern="^(send|skip)$")
-    subject: Optional[str] = None
-    body: Optional[str] = None
+    subject: Optional[str] = Field(default=None, max_length=500)
+    body: Optional[str] = Field(default=None, max_length=20_000)
 
 
 class ResolveExceptions(BaseModel):
-    decisions: list[FollowUpDecision]
+    decisions: list[FollowUpDecision] = Field(max_length=100)
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +96,31 @@ def vendor_dict(v: Vendor) -> dict:
     }
 
 
+_MATCHED_BY = {"thread": "matched by thread", "headers": "matched by reply headers", "tag_sender": "matched by RFQ tag and sender",
+               "tag_unknown_sender": "unknown sender using the RFQ tag"}
+
+
+def audit_detail(a: AuditEvent) -> str:
+    """One readable line per audit event; the full data stays in the database."""
+    d = a.data or {}
+    if a.event == "vendors_approved":
+        return f"{len(d.get('vendor_ids') or [])} vendors, " + (f"sandbox inbox {d['sandbox']}" if d.get("sandbox") else "sent live")
+    if a.event == "rfqs_sent":
+        return ", ".join(f"{t.get('status', '').lower()} to {t.get('to')}" for t in (d.get("sent") or {}).values())
+    if a.event == "reply_captured":
+        return " · ".join(filter(None, [d.get("from"), _MATCHED_BY.get(d.get("match_method"), ""),
+                                        ", ".join(d.get("attachments") or [])]))
+    if a.event == "quote_parsed":
+        q = d.get("quote") or {}
+        total = f"landed {q.get('currency')} {q['total_landed_cost']:,.0f}" if q.get("total_landed_cost") is not None else "no total"
+        return f"{q.get('vendor_name')} v{q.get('version', 1)}, {total}"
+    if a.event == "exceptions_resolved":
+        return ", ".join(x.get("action", "") for x in d.get("decisions") or [])
+    if a.event == "followup_approved":
+        return f"to {d.get('to')}"
+    return ""
+
+
 async def _get_rfq(s: AsyncSession, rfq_id: str) -> RFQ:
     rfq = await s.get(RFQ, rfq_id)
     if rfq is None:
@@ -103,14 +128,10 @@ async def _get_rfq(s: AsyncSession, rfq_id: str) -> RFQ:
     return rfq
 
 
-def new_rfq_id() -> str:
-    return f"PG-{datetime.now(timezone.utc).year}-{secrets.token_hex(2).upper()}"
-
-
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(live_only)])
 async def create_rfq(body: CreateRFQ, s: AsyncSession = Depends(get_session), user: str = Depends(current_user)):
     rfq_id = new_rfq_id()
     while await s.get(RFQ, rfq_id) is not None:
@@ -154,6 +175,8 @@ async def get_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
     followups = (await s.execute(select(FollowUp).where(FollowUp.rfq_id == rfq_id).order_by(FollowUp.created_at))).scalars().all()
     inbound = (await s.execute(select(InboundMessage).where(InboundMessage.rfq_id == rfq_id).order_by(InboundMessage.created_at))).scalars().all()
 
+    audits = (await s.execute(select(AuditEvent).where(AuditEvent.rfq_id == rfq_id).order_by(AuditEvent.created_at.desc()).limit(100))).scalars().all()
+
     paused = None
     interrupts: list = []
     try:
@@ -172,7 +195,7 @@ async def get_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
         "interrupts": interrupts,
         "vendors": [vendor_dict(v) for v in vendors],
         "sent_threads": [
-            {"vendor_id": t.vendor_id, "to": t.to_address, "intended": t.intended_address, "subject": t.subject,
+            {"vendor_id": t.vendor_id, "to": t.to_address, "intended": t.intended_address, "subject": t.subject, "body": t.body,
              "status": t.status, "gmail_thread_id": t.gmail_thread_id, "sent_at": _iso(t.sent_at), "error": t.error}
             for t in threads
         ],
@@ -194,10 +217,12 @@ async def get_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
              "match_method": m.match_method}
             for m in inbound
         ],
+        "audit": [{"id": a.id, "actor": a.actor, "event": a.event, "at": _iso(a.created_at), "detail": audit_detail(a)}
+                  for a in audits],
     }
 
 
-@router.patch("/{rfq_id}/vendors/{vendor_id}")
+@router.patch("/{rfq_id}/vendors/{vendor_id}", dependencies=[Depends(live_only)])
 async def patch_vendor(rfq_id: str, vendor_id: str, body: VendorPatch, s: AsyncSession = Depends(get_session)):
     v = await s.get(Vendor, vendor_id)
     if v is None or v.rfq_id != rfq_id:
@@ -212,7 +237,7 @@ async def patch_vendor(rfq_id: str, vendor_id: str, body: VendorPatch, s: AsyncS
     return vendor_dict(v)
 
 
-@router.post("/{rfq_id}/vendors", status_code=201)
+@router.post("/{rfq_id}/vendors", status_code=201, dependencies=[Depends(live_only)])
 async def add_vendor(rfq_id: str, body: ManualVendor, s: AsyncSession = Depends(get_session)):
     await _get_rfq(s, rfq_id)
     email = str(body.contact_email).lower()
@@ -233,7 +258,7 @@ async def add_vendor(rfq_id: str, body: ManualVendor, s: AsyncSession = Depends(
     return vendor_dict(v)
 
 
-@router.post("/{rfq_id}/preview-drafts")
+@router.post("/{rfq_id}/preview-drafts", dependencies=[Depends(live_only)])
 async def preview_drafts(rfq_id: str, body: PreviewDrafts, s: AsyncSession = Depends(get_session)):
     rfq = await _get_rfq(s, rfq_id)
     vendors = (await s.execute(select(Vendor).where(Vendor.rfq_id == rfq_id, Vendor.id.in_(body.vendor_ids)))).scalars().all()
@@ -245,7 +270,7 @@ async def preview_drafts(rfq_id: str, body: PreviewDrafts, s: AsyncSession = Dep
     return out
 
 
-@router.post("/{rfq_id}/approve-vendors")
+@router.post("/{rfq_id}/approve-vendors", dependencies=[Depends(live_only)])
 async def approve_vendors(
     rfq_id: str, body: ApproveVendors, s: AsyncSession = Depends(get_session), user: str = Depends(current_user)
 ):
@@ -345,7 +370,7 @@ async def complete(rfq_id: str, s: AsyncSession = Depends(get_session)):
     return {"ok": True, "best": best}
 
 
-@router.delete("/{rfq_id}")
+@router.delete("/{rfq_id}", dependencies=[Depends(live_only)])
 async def delete_rfq(rfq_id: str, s: AsyncSession = Depends(get_session)):
     await _get_rfq(s, rfq_id)
     try:

@@ -3,18 +3,22 @@ from __future__ import annotations
 
 import logging
 import ssl
+import time
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
+
+PING_AFTER_IDLE_SECONDS = 15
 
 _engine: Optional[AsyncEngine] = None
 _sessionmaker: Optional[async_sessionmaker[AsyncSession]] = None
@@ -33,14 +37,33 @@ def get_engine() -> AsyncEngine:
         connect_args["statement_cache_size"] = 0
         _engine = create_async_engine(
             settings.sqlalchemy_dsn,
-            pool_pre_ping=True,
             pool_size=5,
             max_overflow=5,
             pool_recycle=300,
             connect_args=connect_args,
         )
+        _ping_idle_connections(_engine)
         _sessionmaker = async_sessionmaker(_engine, expire_on_commit=False)
     return _engine
+
+
+def _ping_idle_connections(engine: AsyncEngine) -> None:
+    """Like pool_pre_ping, but only for connections that sat unused. A ping costs 4 round trips, which nearly doubled
+    the time of our many short transactions; a connection used seconds ago is still open."""
+
+    @event.listens_for(engine.sync_engine, "checkin")
+    def remember(_conn, record) -> None:
+        record.info["idle_since"] = time.monotonic()
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def check(conn, record, _proxy) -> None:
+        idle_since = record.info.get("idle_since")
+        if idle_since is None or time.monotonic() - idle_since < PING_AFTER_IDLE_SECONDS:
+            return
+        try:
+            engine.sync_engine.dialect.do_ping(conn)
+        except Exception as exc:
+            raise DisconnectionError("connection was closed while idle") from exc  # the pool opens a new one
 
 
 def session_factory() -> async_sessionmaker[AsyncSession]:

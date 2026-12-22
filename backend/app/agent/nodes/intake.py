@@ -19,6 +19,7 @@ Rules:
 - target_budget_per_unit is the per-unit budget as a plain number. If the buyer gives a total budget,
   divide by quantity. Recognise ₹ / Rs / INR -> INR, $ -> USD, € -> EUR, £ -> GBP. "55k" = 55000,
   "1.2 lakh" = 120000, "2 crore" = 20000000.
+- The budget is confidential. Put it ONLY in target_budget_per_unit, never in item, specs or additional_requirements.
 - deadline_days: convert phrases like "within 3 weeks" to days (21). If a date is given, compute days from today.
 - specs: every concrete technical requirement as name/value pairs.
 - category: a short supplier-search category (e.g. "laptops / IT hardware", "office chairs / furniture").
